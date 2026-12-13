@@ -104,6 +104,9 @@ def validate_upload(
     upload_requested: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     """Validate local media, metadata, rights preflight and explicit approvals."""
+    video_path_text = str(video_path)
+    if "://" in video_path_text:
+        raise FileNotFoundError(f"local video file does not exist: {video_path_text}") from None
     video = Path(video_path).expanduser()
     try:
         video_info = video.lstat()
