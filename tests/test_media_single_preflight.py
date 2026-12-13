@@ -88,6 +88,30 @@ class MediaSinglePreflightTests(unittest.TestCase):
         self.assertEqual(report["status"], "FAIL")
         self.assertIn("symbolic links", report["error"])
 
+    @patch("backend.app.media_single_preflight.subprocess.run")
+    def test_rejects_boolean_null_and_overflowing_duration(self, run):
+        for raw in ("true", "null", "1" + "0" * 400):
+            run.return_value = SimpleNamespace(stdout=(
+                '{"format": {"duration": ' + raw + ', "format_name": "mov"},'
+                ' "streams": [{"codec_type": "video", "codec_name": "h264"}]}'
+            ))
+            report = inspect_one_video(self.video)
+            self.assertEqual(report["status"], "FAIL", raw[:20])
+            self.assertIn("invalid metadata", report["error"])
+
+    @patch("backend.app.media_single_preflight.subprocess.run")
+    def test_rejects_path_replaced_while_probe_runs(self, run):
+        replacement = self.root / "replacement.mp4"
+        replacement.write_bytes(b"different-video")
+        def replace_then_return(*args, **kwargs):
+            self.video.unlink()
+            replacement.rename(self.video)
+            return SimpleNamespace(stdout=GOOD_PROBE)
+        run.side_effect = replace_then_return
+        report = inspect_one_video(self.video)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertIn("changed while", report["error"])
+
     def test_rejects_missing_empty_and_unsupported_files(self):
         self.assertEqual(inspect_one_video(self.root / "missing.mp4")["status"], "FAIL")
         empty = self.root / "empty.mp4"
