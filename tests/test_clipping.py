@@ -215,6 +215,53 @@ class ClipRenderTests(unittest.TestCase):
             with self.assertRaisesRegex(ClipRenderError, "ffprobe executable not found"):
                 probe_source_duration("source.mov")
 
+    def test_rejects_symlink_source(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "target.mov"
+            target.write_bytes(b"synthetic")
+            link = Path(folder) / "link.mov"
+            try:
+                link.symlink_to(target)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            with self.assertRaisesRegex(ValueError, "symbolic link"):
+                render_clip(link, Path(folder) / "clip.mp4", 0, 2, rights_confirmed=True)
+
+    def test_source_mutated_during_probe_is_rejected_before_ffmpeg(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.mov"
+            source.write_bytes(b"synthetic")
+
+            def mutating_probe(path, binary="ffprobe"):
+                Path(path).write_bytes(b"different longer media")
+                return 3600.0
+
+            with patch("backend.app.clipping.probe_source_duration", side_effect=mutating_probe), patch(
+                "backend.app.clipping.subprocess.run"
+            ) as run:
+                with self.assertRaisesRegex(ClipRenderError, "changed during rendering"):
+                    render_clip(source, Path(folder) / "clip.mp4", 0, 2, rights_confirmed=True)
+            run.assert_not_called()
+            self.assertFalse((Path(folder) / "clip.mp4").exists())
+
+    def test_source_mutated_during_ffmpeg_is_never_published(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.mov"
+            output = Path(folder) / "clip.mp4"
+            source.write_bytes(b"synthetic")
+
+            def fake_ffmpeg(command, **kwargs):
+                Path(command[-1]).write_bytes(b"synthetic mp4")
+                source.write_bytes(b"swapped media contents")
+
+            with patch("backend.app.clipping.subprocess.run", side_effect=fake_ffmpeg), patch(
+                "backend.app.clipping.verify_rendered_media"
+            ):
+                with self.assertRaisesRegex(ClipRenderError, "changed during rendering"):
+                    render_clip(source, output, 0, 2, rights_confirmed=True)
+            self.assertFalse(output.exists())
+            self.assertFalse(list(Path(folder).glob(".clip-*.mp4")))
+
 
 if __name__ == "__main__":
     unittest.main()

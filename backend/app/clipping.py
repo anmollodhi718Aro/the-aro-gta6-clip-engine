@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -16,6 +17,34 @@ MAX_CLIP_SECONDS = 180.0
 
 class ClipRenderError(RuntimeError):
     """Raised when FFmpeg cannot produce or safely publish a valid clip."""
+
+def _source_identity(source: Path) -> tuple[int, int, int, int, int, int]:
+    """Return a stable identity for a regular, non-symlink source file.
+
+    Ported in spirit from PR #386 (single_clip_render): the file probed for
+    duration must be the same file FFmpeg renders. A symlink source or a
+    source replaced/mutated between probe and publish fails closed instead
+    of silently rendering different media than was rights-checked.
+    """
+    try:
+        info = source.lstat()
+    except OSError as exc:
+        raise FileNotFoundError(f"input media file does not exist: {source}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError("input media must not be a symbolic link")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("input media must be a regular file")
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode)
+
+
+def _require_unchanged_source(source: Path, identity: tuple[int, ...]) -> None:
+    try:
+        current = _source_identity(source)
+    except (FileNotFoundError, ValueError) as exc:
+        raise ClipRenderError("input media changed during rendering; clip not published") from exc
+    if current != identity:
+        raise ClipRenderError("input media changed during rendering; clip not published")
+
 
 def probe_source_duration(input_path: str | Path, ffprobe_binary: str = "ffprobe") -> float:
     """Return the finite source duration, with clear errors for bad media/tools.
@@ -64,12 +93,14 @@ def render_clip(
     if not rights_confirmed:
         raise PermissionError("media processing requires explicit rights confirmation")
 
-    source = Path(input_path).expanduser().resolve()
+    source = Path(input_path).expanduser()
+    if not source.is_absolute():
+        source = Path.cwd() / source
     destination = Path(output_path).expanduser().resolve()
-
-    if not source.is_file():
-        raise FileNotFoundError(f"input media file does not exist: {source}")
-    if source == destination:
+    source_identity = _source_identity(source)
+    # Compare against the resolved destination so a hard path alias of the
+    # source cannot be used as the output either.
+    if source.resolve() == destination:
         raise ValueError("output path must differ from input path")
     if destination.suffix.lower() != ".mp4":
         raise ValueError("output path must use the .mp4 extension")
@@ -84,6 +115,7 @@ def render_clip(
         raise ValueError(f"clip duration cannot exceed {MAX_CLIP_SECONDS:g} seconds")
 
     media_duration = probe_source_duration(source, ffprobe_binary)
+    _require_unchanged_source(source, source_identity)
     if end_seconds > media_duration:
         raise ValueError(
             f"clip end {end_seconds:g}s exceeds source media duration {media_duration:g}s"
@@ -157,6 +189,7 @@ def render_clip(
         except (OSError, RuntimeError, ValueError) as exc:
             raise ClipRenderError(f"rendered output failed media validation: {exc}") from exc
 
+        _require_unchanged_source(source, source_identity)
         try:
             os.link(temporary_output, destination)
         except FileExistsError:
