@@ -17,6 +17,33 @@ MAX_CLIP_SECONDS = 180.0
 class ClipRenderError(RuntimeError):
     """Raised when FFmpeg cannot produce or safely publish a valid clip."""
 
+def probe_source_duration(input_path: str | Path, ffprobe_binary: str = "ffprobe") -> float:
+    """Return the finite source duration, with clear errors for bad media/tools.
+
+    Ported from PR #35 (video_clipper.probe_duration): without this check a
+    clip end beyond the source media only failed opaquely inside FFmpeg.
+    """
+    command = [
+        ffprobe_binary, "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(input_path),
+    ]
+    try:
+        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=30)
+    except FileNotFoundError as exc:
+        raise ClipRenderError(f"ffprobe executable not found: {ffprobe_binary}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ClipRenderError("ffprobe timed out while inspecting the source video") from exc
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip()
+        raise ClipRenderError(detail or "ffprobe could not inspect the source video") from exc
+    try:
+        duration = float(result.stdout.strip())
+    except (TypeError, ValueError) as exc:
+        raise ClipRenderError("ffprobe did not return a valid media duration") from exc
+    if not math.isfinite(duration) or duration <= 0:
+        raise ClipRenderError("input media has no valid finite duration")
+    return duration
+
 
 def render_clip(
     input_path: str | Path,
@@ -48,13 +75,19 @@ def render_clip(
         raise ValueError("output path must use the .mp4 extension")
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"output already exists: {destination}")
-    if not math.isfinite(start_seconds) or not math.isfinite(end_seconds):
+    if isinstance(start_seconds, bool) or isinstance(end_seconds, bool) or not isinstance(start_seconds, (int, float)) or not isinstance(end_seconds, (int, float)) or not math.isfinite(start_seconds) or not math.isfinite(end_seconds):
         raise ValueError("clip bounds must be finite numbers")
     if start_seconds < 0 or end_seconds <= start_seconds:
         raise ValueError("clip bounds must satisfy 0 <= start < end")
     duration = end_seconds - start_seconds
     if duration > MAX_CLIP_SECONDS:
         raise ValueError(f"clip duration cannot exceed {MAX_CLIP_SECONDS:g} seconds")
+
+    media_duration = probe_source_duration(source, ffprobe_binary)
+    if end_seconds > media_duration:
+        raise ValueError(
+            f"clip end {end_seconds:g}s exceeds source media duration {media_duration:g}s"
+        )
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(

@@ -7,10 +7,17 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from backend.app.clipping import ClipRenderError, render_clip
+from backend.app.clipping import ClipRenderError, probe_source_duration, render_clip
 
 
 class ClipRenderTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Existing render tests use synthetic sources; source-duration probing
+        # is covered separately below with its own mocks.
+        probe = patch("backend.app.clipping.probe_source_duration", return_value=3600.0)
+        probe.start()
+        self.addCleanup(probe.stop)
+
     def test_requires_explicit_rights_confirmation(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "source.mov"
@@ -187,6 +194,26 @@ class ClipRenderTests(unittest.TestCase):
             with patch("backend.app.clipping.subprocess.run", side_effect=FileNotFoundError):
                 with self.assertRaises(ClipRenderError):
                     render_clip(source, Path(folder) / "clip.mp4", 0, 2, rights_confirmed=True)
+
+    def test_rejects_clip_end_beyond_source_duration(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.mov"
+            source.write_bytes(b"synthetic")
+            with patch("backend.app.clipping.probe_source_duration", return_value=5.0):
+                with self.assertRaisesRegex(ValueError, "exceeds source media duration"):
+                    render_clip(source, Path(folder) / "clip.mp4", 3, 6, rights_confirmed=True)
+
+    def test_probe_source_duration_parses_and_rejects_bad_media(self) -> None:
+        ok = subprocess.CompletedProcess([], 0, stdout="12.5\n", stderr="")
+        with patch("backend.app.clipping.subprocess.run", return_value=ok):
+            self.assertEqual(probe_source_duration("source.mov"), 12.5)
+        bad = subprocess.CompletedProcess([], 0, stdout="N/A\n", stderr="")
+        with patch("backend.app.clipping.subprocess.run", return_value=bad):
+            with self.assertRaises(ClipRenderError):
+                probe_source_duration("source.mov")
+        with patch("backend.app.clipping.subprocess.run", side_effect=FileNotFoundError):
+            with self.assertRaisesRegex(ClipRenderError, "ffprobe executable not found"):
+                probe_source_duration("source.mov")
 
 
 if __name__ == "__main__":
