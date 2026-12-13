@@ -5,15 +5,22 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from backend.app.batch_render import load_failed_rows, parse_approvals, run_batch
+from backend.app.batch_render import batch_exit_code, load_failed_rows, parse_approvals, run_batch
 
 
 class BatchRenderTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
+        probe_patch = patch(
+            "backend.app.batch_render.probe_media",
+            side_effect=lambda path, ffprobe_binary="ffprobe": SimpleNamespace(duration_seconds=10.0 if "clip_003" in str(path) else 15.0),
+        )
+        self.probe_media = probe_patch.start()
+        self.addCleanup(probe_patch.stop)
         self.csv_path = self.root / "candidates.csv"
         self.media = self.root / "authorized-local.mp4"
         self.media.write_bytes(b"local synthetic media")
@@ -31,8 +38,30 @@ class BatchRenderTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
+
     def test_parse_approvals(self) -> None:
         self.assertEqual(parse_approvals("1, 3"), {1, 3})
+
+    def test_batch_exit_code_fails_when_an_approved_row_is_blocked(self) -> None:
+        self.assertEqual(batch_exit_code([{"status": "blocked"}]), 1)
+
+    def test_batch_exit_code_fails_when_a_row_failed(self) -> None:
+        self.assertEqual(batch_exit_code([{"status": "failed"}]), 1)
+
+    def test_batch_exit_code_allows_dry_run_and_unapproved_rows(self) -> None:
+        self.assertEqual(batch_exit_code([{"status": "planned"}, {"status": "not_approved"}]), 0)
+
+    def test_output_duration_mismatch_marks_render_as_failed(self) -> None:
+        self.probe_media.side_effect = None
+        self.probe_media.return_value = SimpleNamespace(duration_seconds=12.0)
+        with patch("backend.app.batch_render.render_clip"):
+            result = run_batch(
+                self.csv_path, self.media, self.root / "bad-output", {1},
+                execute=True, rights_confirmed=True, media_duration_seconds=100.0,
+            )
+        self.assertEqual(result[0]["status"], "failed")
+        self.assertIn("does not match selected range", result[0]["message"])
+        self.assertEqual(batch_exit_code(result), 1)
 
     def test_rejects_empty_or_invalid_approvals(self) -> None:
         for value in ("", "0", "one", "1,0"):
@@ -62,6 +91,8 @@ class BatchRenderTests(unittest.TestCase):
             )
         self.assertEqual(render.call_count, 2)
         self.assertEqual([item["status"] for item in result], ["rendered", "blocked", "rendered"])
+        self.assertEqual(result[0]["output_duration_seconds"], 15.0)
+        self.assertEqual(result[2]["output_duration_seconds"], 10.0)
         self.assertTrue(all(call.kwargs["rights_confirmed"] for call in render.call_args_list))
 
     def test_vertical_option_is_recorded_and_forwarded_to_renderer(self) -> None:
