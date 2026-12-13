@@ -8,6 +8,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
+from .console_encoding import configure_console_encoding
 
 
 _ALLOWED_STATUSES = {"planned", "rendered", "blocked", "not_approved", "failed"}
@@ -119,6 +120,7 @@ document.getElementById('export-review').addEventListener('click',()=>{{
 
 
 def main() -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(description="Build a local, read-only HTML dashboard from a batch render JSON report.")
     parser.add_argument("report", type=Path, help="batch_render_report.json")
     parser.add_argument("--output", type=Path, default=Path("clip_review_dashboard.html"))

@@ -17,6 +17,7 @@ from .candidate_quality import score_rows
 from .cli import analyze_file
 from .clip_pack import load_clock_sync, map_candidates_to_media, write_clip_pack
 from .detection import DetectorConfig
+from .console_encoding import configure_console_encoding
 
 
 def run_pipeline(
@@ -108,6 +109,7 @@ def run_pipeline(
 
 
 def main() -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(
         description="Build a local scored clip-review pack from permitted chat events and measured clock anchors."
     )

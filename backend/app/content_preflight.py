@@ -14,6 +14,7 @@ from typing import Any
 
 from backend.app.rights_registry import SourceRightsRegistry
 from backend.app.output_manager import write_json_atomic
+from backend.app.console_encoding import configure_console_encoding
 
 
 def preflight_content_pack(
@@ -115,6 +116,7 @@ def preflight_content_pack(
 
 
 def main() -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(
         description="Check declared visual assets against the source rights registry."
     )

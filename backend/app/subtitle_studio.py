@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .output_manager import write_texts_no_overwrite
+from .console_encoding import configure_console_encoding
 
 
 _TIMESTAMP = re.compile(r"^(\d{2}):(\d{2}):(\d{2}),(\d{3})$")
@@ -125,6 +126,7 @@ def build_subtitles(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(
         description="Format an operator-supplied timed transcript as SRT and run subtitle checks."
     )

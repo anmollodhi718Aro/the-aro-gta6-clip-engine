@@ -30,6 +30,7 @@ from backend.app.output_manager import write_json_no_overwrite, write_texts_no_o
 from backend.app.clock_sync import ClockAnchor, fit_clock_sync
 from backend.app.creator_watchlist import SevenDayMetrics, ranking_report
 from backend.app.creator_watchlist_dashboard import render_dashboard as render_creator_dashboard
+from backend.app.console_encoding import configure_console_encoding
 
 APP_NAME = "THE ARO Studio"
 STATUSES = {"planned", "rendered", "blocked", "not_approved", "failed"}
@@ -483,6 +484,7 @@ def serve(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(description="Run the all-in-one THE ARO local dashboard.")
     parser.add_argument("--host", default="127.0.0.1", help="Keep localhost unless you understand network exposure.")
     parser.add_argument("--port", type=int, default=8765)

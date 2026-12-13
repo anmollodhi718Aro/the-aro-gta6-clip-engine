@@ -12,6 +12,7 @@ from .detection import DetectorConfig, detect_chat_spikes
 from .consent_registry import ConsentRegistry
 from .models import PermissionRecord
 from .youtube_live_chat import YouTubeLiveChatClient
+from .console_encoding import configure_console_encoding
 
 
 def run(
@@ -64,6 +65,7 @@ def run(
 
 
 def main() -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(description="Analyze one bounded page of an authorized public YouTube live chat.")
     parser.add_argument("video_id")
     source = parser.add_mutually_exclusive_group(required=True)

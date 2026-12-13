@@ -14,6 +14,7 @@ import stat
 import sys
 from pathlib import Path
 from typing import Any
+from .console_encoding import configure_console_encoding
 
 
 UPLOAD_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
@@ -204,6 +205,7 @@ def upload_video(
 
 
 def main() -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(
         description="Dry-run or explicitly approved upload of one local video through YouTube Data API v3."
     )

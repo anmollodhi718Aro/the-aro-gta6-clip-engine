@@ -20,6 +20,7 @@ from typing import Any
 from .clock_sync import ClockAnchor, ClockSync, fit_clock_sync
 from .clipping import MAX_CLIP_SECONDS
 from .models import parse_datetime
+from .console_encoding import configure_console_encoding
 
 
 FIELDS = [
@@ -209,6 +210,7 @@ def write_clip_pack(rows: list[dict[str, Any]], output_dir: str | Path) -> tuple
 
 
 def main() -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(
         description="Map reviewed chat candidates to a local recording with a measured clock."
     )

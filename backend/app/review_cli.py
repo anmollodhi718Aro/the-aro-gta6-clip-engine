@@ -4,8 +4,10 @@ import argparse,json,sys
 from datetime import datetime,timezone
 from pathlib import Path
 from .review import ReviewLedger
+from .console_encoding import configure_console_encoding
 
 def main():
+    configure_console_encoding()
     p=argparse.ArgumentParser(description="Record a local human review decision.")
     p.add_argument("clip_plan",type=Path); p.add_argument("--candidate-id",required=True)
     p.add_argument("--decision",required=True,choices=("approved","rejected"))

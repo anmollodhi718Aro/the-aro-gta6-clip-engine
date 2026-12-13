@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .creator_watchlist_cli import _atomic_write_text
+from .console_encoding import configure_console_encoding
 
 
 def _safe_source_link(value: object) -> str:
@@ -122,6 +123,7 @@ def run(input_path: Path, output_path: Path) -> int:
 
 
 def main() -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(description="Build an offline HTML dashboard from a creator ranking JSON report.")
     parser.add_argument("input", type=Path, help="Creator ranking JSON report")
     parser.add_argument("--output", type=Path, default=Path("creator_watchlist.html"))
