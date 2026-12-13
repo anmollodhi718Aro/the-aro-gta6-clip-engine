@@ -9,6 +9,8 @@ import argparse
 import json
 import math
 import mimetypes
+import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +18,18 @@ from typing import Any
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".mpeg", ".mpg"}
 PROBE_TIMEOUT_SECONDS = 30
+
+
+def _file_identity(file_stat: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    """Fields used to detect replacement or mutation during the metadata probe."""
+    return (
+        file_stat.st_dev,
+        file_stat.st_ino,
+        file_stat.st_size,
+        file_stat.st_mtime_ns,
+        file_stat.st_ctime_ns,
+        stat.S_IFMT(file_stat.st_mode),
+    )
 
 
 def inspect_one_video(video_path: str | Path, *, ffprobe_binary: str = "ffprobe") -> dict[str, Any]:
@@ -35,12 +49,12 @@ def inspect_one_video(video_path: str | Path, *, ffprobe_binary: str = "ffprobe"
         "manual_review_required": True,
     }
     try:
-        if path.is_symlink():
-            raise ValueError("symbolic links are not accepted as media inputs")
         if path.suffix.lower() not in VIDEO_EXTENSIONS:
             raise ValueError("selected file does not have a supported video extension")
-        before = path.stat()
-        if not path.is_file():
+        before = path.lstat()
+        if stat.S_ISLNK(before.st_mode):
+            raise ValueError("symbolic links are not accepted as media inputs")
+        if not stat.S_ISREG(before.st_mode):
             raise ValueError("selected path is not a regular file")
         if before.st_size <= 0:
             raise ValueError("selected video file is empty")
@@ -66,8 +80,13 @@ def inspect_one_video(video_path: str | Path, *, ffprobe_binary: str = "ffprobe"
         try:
             payload = json.loads(probe.stdout)
             media_format = payload["format"] if isinstance(payload, dict) else None
-            duration = float(media_format["duration"]) if isinstance(media_format, dict) else None
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            raw_duration = media_format["duration"] if isinstance(media_format, dict) else None
+            # bool is an int subclass (float(True) == 1.0); a JSON boolean or
+            # null is not a media duration. OverflowError covers huge ints.
+            if isinstance(raw_duration, bool) or raw_duration is None:
+                raise ValueError("ffprobe duration must be a number or numeric string")
+            duration = float(raw_duration)
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError, OverflowError) as exc:
             raise ValueError("ffprobe returned incomplete or invalid metadata") from exc
         if not isinstance(payload, dict):
             raise ValueError("ffprobe metadata root must be an object")
@@ -83,10 +102,10 @@ def inspect_one_video(video_path: str | Path, *, ffprobe_binary: str = "ffprobe"
         if not video_streams:
             raise ValueError("selected file has no video stream")
 
-        after = path.stat()
-        if (before.st_size, before.st_mtime_ns, before.st_ino) != (
-            after.st_size, after.st_mtime_ns, after.st_ino
-        ):
+        # lstat rejects a path swapped to a symlink; identity also detects a
+        # replacement or ordinary in-place mutation while FFprobe was running.
+        after = path.lstat()
+        if stat.S_ISLNK(after.st_mode) or _file_identity(before) != _file_identity(after):
             raise RuntimeError("selected file changed while it was being inspected")
 
         mime_type, _ = mimetypes.guess_type(path.name)
