@@ -23,14 +23,14 @@ Write-Host ""
 $pythonExe = $null
 $pythonPrefix = @()
 
-# Prefer the Windows Python launcher when it has a Python 3.11 runtime.
-# Fall back to the active "python" command if that runtime is unavailable.
+# Prefer the Windows Python launcher and let it select an installed Python 3.x.
+# The version check enforces 3.11+ without requiring exactly Python 3.11.
 $launcher = Get-Command py -ErrorAction SilentlyContinue
 if ($launcher) {
-    & $launcher.Source -3.11 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" *> $null
+    & $launcher.Source -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" *> $null
     if ($LASTEXITCODE -eq 0) {
         $pythonExe = $launcher.Source
-        $pythonPrefix = @("-3.11")
+        $pythonPrefix = @("-3")
     }
 }
 
@@ -52,6 +52,10 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { throw "FFmpeg is 
 if (-not (Get-Command ffprobe -ErrorAction SilentlyContinue)) { throw "ffprobe is missing from PATH. Install FFmpeg including ffprobe and reopen this window." }
 
 $mediaInput = Read-Host "Full path to your authorized local video"
+if ([string]::IsNullOrWhiteSpace($mediaInput)) { throw "No video path supplied." }
+# Explorer drag-and-drop and copied file paths are often wrapped in quotes.
+# Accept either quoted or unquoted paths before checking the actual file.
+$mediaInput = $mediaInput.Trim().Trim([char[]](34, 39)).Trim()
 if ([string]::IsNullOrWhiteSpace($mediaInput)) { throw "No video path supplied." }
 if (-not (Test-Path -LiteralPath $mediaInput -PathType Leaf)) { throw "The selected local video file does not exist." }
 $mediaPath = (Resolve-Path -LiteralPath $mediaInput).Path
