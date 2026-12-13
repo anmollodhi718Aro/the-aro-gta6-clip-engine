@@ -12,6 +12,7 @@ from typing import Any
 
 from .detection import DetectorConfig, detect_chat_spikes
 from .models import ChatEvent, PermissionRecord
+from .console_encoding import configure_console_encoding
 
 
 def _write_json_atomically(output_path: Path, payload: dict[str, Any]) -> None:
@@ -60,6 +61,7 @@ def analyze_file(input_path: Path, output_path: Path, config: DetectorConfig) ->
 
 
 def main() -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(description="Analyze authorized chat events for highlight candidates.")
     parser.add_argument("input", type=Path, help="JSON file with permission and events")
     parser.add_argument("--output", type=Path, default=Path("clip_plan.json"))

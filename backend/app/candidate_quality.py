@@ -12,6 +12,7 @@ import math
 import sys
 from pathlib import Path
 from typing import Any
+from .console_encoding import configure_console_encoding
 
 
 ACTIVITY_WEIGHT = 40
@@ -94,6 +95,7 @@ def score_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def main() -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(
         description="Add explainable review-suitability scores to a measured candidate CSV."
     )

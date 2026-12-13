@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .creator_watchlist import SevenDayMetrics, ranking_report
+from .console_encoding import configure_console_encoding
 
 
 def _parse_datetime(value: str, field: str) -> datetime:
@@ -84,6 +85,7 @@ def run(input_path: Path, output_path: Path) -> int:
 
 
 def main() -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(description="Rank supplied GTA creator metrics over one exact seven-day window.")
     parser.add_argument("input", type=Path, help="JSON file containing a metrics array")
     parser.add_argument("--output", type=Path, default=Path("creator_ranking.json"))

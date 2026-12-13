@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+from .console_encoding import configure_console_encoding
 
 
 def _required_text(data: dict[str, Any], key: str) -> str:
@@ -149,6 +150,7 @@ def render_markdown(pack: dict[str, Any]) -> str:
 
 
 def main() -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(description="Create an original THE ARO commentary production pack.")
     parser.add_argument("input", type=Path, help="JSON with sourced research notes and original commentary")
     parser.add_argument("--output", type=Path, default=Path("content_pack.md"))

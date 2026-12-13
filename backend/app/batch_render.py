@@ -16,6 +16,7 @@ from typing import Any
 from .clipping import MAX_CLIP_SECONDS, render_clip
 from .output_manager import create_run_directory, make_run_id, write_json_atomic
 from .media_probe import probe_media
+from .console_encoding import configure_console_encoding
 
 
 REQUIRED_COLUMNS = {"start_seconds", "end_seconds", "renderable"}
@@ -223,6 +224,7 @@ def batch_exit_code(results: list[dict[str, Any]]) -> int:
 
 
 def main() -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(
         description="Dry-run or render explicitly approved candidates from a local review CSV."
     )

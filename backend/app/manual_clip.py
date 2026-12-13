@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .clipping import MAX_CLIP_SECONDS
+from .console_encoding import configure_console_encoding
 
 FIELDS = [
     "source_id", "score", "peak_message_count", "peak_window_start",
@@ -111,6 +112,7 @@ def write_manual_csv(rows: list[dict[str, Any]], output: str | Path) -> Path:
 
 
 def main() -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(
         description="Create a batch-render CSV from manually selected offsets in a local authorized video."
     )

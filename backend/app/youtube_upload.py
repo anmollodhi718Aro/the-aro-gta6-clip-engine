@@ -14,6 +14,7 @@ import stat
 import sys
 from pathlib import Path
 from typing import Any
+from .console_encoding import configure_console_encoding
 
 
 UPLOAD_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
@@ -103,6 +104,9 @@ def validate_upload(
     upload_requested: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     """Validate local media, metadata, rights preflight and explicit approvals."""
+    video_path_text = str(video_path)
+    if "://" in video_path_text:
+        raise FileNotFoundError(f"local video file does not exist: {video_path_text}") from None
     video = Path(video_path).expanduser()
     try:
         video_info = video.lstat()
@@ -204,6 +208,7 @@ def upload_video(
 
 
 def main() -> int:
+    configure_console_encoding()
     parser = argparse.ArgumentParser(
         description="Dry-run or explicitly approved upload of one local video through YouTube Data API v3."
     )
