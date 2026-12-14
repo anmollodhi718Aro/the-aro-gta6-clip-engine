@@ -38,6 +38,52 @@ class DetectionTests(unittest.TestCase):
                 ))
         return events
 
+    def test_rejects_non_finite_or_boolean_spike_multipliers(self) -> None:
+        for multiplier in (float("nan"), float("inf"), float("-inf"), True, "2", None):
+            with self.subTest(multiplier=multiplier):
+                with self.assertRaisesRegex(ValueError, "finite positive number"):
+                    DetectorConfig(spike_multiplier=multiplier)
+
+    def test_rejects_non_integer_detector_count_and_padding_fields(self) -> None:
+        invalid_values = (True, 1.5, "2", None)
+        for field_name in (
+            "window_seconds",
+            "baseline_windows",
+            "min_messages",
+            "pre_roll_seconds",
+            "post_roll_seconds",
+        ):
+            for value in invalid_values:
+                with self.subTest(field=field_name, value=value):
+                    with self.assertRaises(ValueError):
+                        DetectorConfig(**{field_name: value})
+
+    def test_rejects_invalid_permission_and_event_container_types(self) -> None:
+        for permission in (None, {}, "permission"):
+            with self.subTest(permission=permission):
+                with self.assertRaisesRegex(ValueError, "permission must be a PermissionRecord"):
+                    detect_chat_spikes([], permission)
+
+        for events in (None, {}, "events", ()):
+            with self.subTest(events=events):
+                with self.assertRaisesRegex(ValueError, "events must be a list of ChatEvent"):
+                    detect_chat_spikes(events, self.permission)
+
+        for events in ([None], [object()], ["event"]):
+            with self.subTest(events=events):
+                with self.assertRaisesRegex(ValueError, "events must be a list of ChatEvent"):
+                    detect_chat_spikes(events, self.permission)
+
+    def test_rejects_invalid_detector_config_objects(self) -> None:
+        for config in (False, 0, [], {}, "default"):
+            with self.subTest(config=config):
+                with self.assertRaisesRegex(ValueError, "config must be a DetectorConfig"):
+                    detect_chat_spikes([], self.permission, config)
+
+    def test_none_config_uses_default_configuration(self) -> None:
+        candidates = detect_chat_spikes(self.make_events([2, 2, 2, 9]), self.permission, None)
+        self.assertEqual(len(candidates), 1)
+
     def test_detects_a_clear_spike(self) -> None:
         candidates = detect_chat_spikes(self.make_events([2, 2, 2, 9]), self.permission, self.config)
         self.assertEqual(len(candidates), 1)
