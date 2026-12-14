@@ -178,6 +178,19 @@ class LoadSelectedCandidateTests(unittest.TestCase):
         self.assertEqual(candidate["source_id"], "authorized-demo")
         self.assertEqual(candidate["duration_seconds"], 6.0)
 
+    def test_accepts_cr_only_records_and_embedded_cr_in_quoted_field(self) -> None:
+        # Ported from PR #390: CR-only record separators and a CR embedded
+        # inside a valid quoted optional field must still parse.
+        header = HEADER.strip() + ",notes\r"
+        path = self.write_csv(
+            header + 'authorized-demo,2,8,6,True,"first line\rsecond line"\r'
+        )
+        candidate = load_selected_candidate(path, 1)
+        self.assertEqual(candidate["source_id"], "authorized-demo")
+        self.assertEqual(candidate["start_seconds"], 2.0)
+        self.assertEqual(candidate["end_seconds"], 8.0)
+        self.assertEqual(candidate["duration_seconds"], 6.0)
+
 
 if __name__ == "__main__":
     unittest.main()
