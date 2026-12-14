@@ -53,6 +53,8 @@ def probe_source_duration(input_path: str | Path, ffprobe_binary: str = "ffprobe
     Ported from PR #35 (video_clipper.probe_duration): without this check a
     clip end beyond the source media only failed opaquely inside FFmpeg.
     """
+    if not isinstance(ffprobe_binary, str) or not ffprobe_binary.strip():
+        raise ValueError("ffprobe_binary must be a non-empty executable name or path")
     command = [
         ffprobe_binary, "-v", "error", "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1", str(input_path),
@@ -91,13 +93,44 @@ def render_clip(
     Vertical mode creates a 1080x1920 canvas with a blurred, cover-scaled
     background and the complete source frame fitted in front.
     """
-    if not rights_confirmed:
+    if not isinstance(rights_confirmed, bool):
+        raise TypeError("rights_confirmed must be an explicit boolean")
+    if rights_confirmed is not True:
         raise PermissionError("media processing requires explicit rights confirmation")
+    # Ported from PR #412: reject malformed path/binary arguments before any
+    # Path conversion or subprocess call, so bad input fails closed with a
+    # clear error instead of an opaque TypeError deep in the render.
+    for name, value in (("input_path", input_path), ("output_path", output_path)):
+        if not isinstance(value, (str, Path)) or (
+            isinstance(value, str) and not value.strip()
+        ):
+            raise ValueError(f"{name} must be a non-empty string or pathlib.Path")
+    for name, value in (
+        ("ffmpeg_binary", ffmpeg_binary),
+        ("ffprobe_binary", ffprobe_binary),
+    ):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{name} must be a non-empty executable name or path")
 
     source = Path(input_path).expanduser()
     if not source.is_absolute():
         source = Path.cwd() / source
-    destination = Path(output_path).expanduser().resolve()
+    requested_destination = Path(output_path).expanduser()
+    if not requested_destination.is_absolute():
+        requested_destination = Path.cwd() / requested_destination
+    if not requested_destination.name:
+        raise ValueError("output_path must name an .mp4 file")
+    # Resolve only the parent directory (PR #412). Resolving the final
+    # component follows a dangling symlink and would publish the render at
+    # the symlink target instead of the requested path. Keeping the final
+    # name lexical means os.link() fails safely if a symlink appears later.
+    if requested_destination.is_symlink():
+        raise FileExistsError(
+            f"output path is a symbolic link: {requested_destination}"
+        )
+    destination = requested_destination.parent.resolve() / requested_destination.name
+    if destination.is_symlink():
+        raise FileExistsError(f"output path is a symbolic link: {destination}")
     source_identity = _source_identity(source)
     # Compare against the resolved destination so a hard path alias of the
     # source cannot be used as the output either.
