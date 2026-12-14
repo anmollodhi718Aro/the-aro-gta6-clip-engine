@@ -14,6 +14,19 @@ from typing import Iterable
 from .models import parse_datetime
 
 
+def _is_finite_number(value: int | float) -> bool:
+    """Return False for numeric values too large for math.isfinite to convert.
+
+    Ported from PR #439: math.isfinite(10**10000) raises OverflowError while
+    converting the oversized integer to float, escaping the controlled
+    ValueError validation contract.
+    """
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 @dataclass(frozen=True)
 class ClockAnchor:
     """One manually verified pair of chat time and local-media position."""
@@ -28,7 +41,7 @@ class ClockAnchor:
         object.__setattr__(self, "chat_time", parse_datetime(self.chat_time).astimezone(timezone.utc))
         if isinstance(self.media_seconds, bool) or not isinstance(self.media_seconds, (int, float)):
             raise ValueError("media_seconds must be a finite number")
-        if not math.isfinite(self.media_seconds) or self.media_seconds < 0:
+        if not _is_finite_number(self.media_seconds) or self.media_seconds < 0:
             raise ValueError("media_seconds must be a finite non-negative number")
         object.__setattr__(self, "media_seconds", float(self.media_seconds))
 
@@ -71,14 +84,14 @@ def fit_clock_sync(
     if (
         isinstance(max_residual_seconds, bool)
         or not isinstance(max_residual_seconds, (int, float))
-        or not math.isfinite(max_residual_seconds)
+        or not _is_finite_number(max_residual_seconds)
         or max_residual_seconds <= 0
     ):
         raise ValueError("max_residual_seconds must be a positive finite number")
     if (
         isinstance(max_drift_ppm, bool)
         or not isinstance(max_drift_ppm, (int, float))
-        or not math.isfinite(max_drift_ppm)
+        or not _is_finite_number(max_drift_ppm)
         or max_drift_ppm <= 0
     ):
         raise ValueError("max_drift_ppm must be a positive finite number")
@@ -111,6 +124,12 @@ def fit_clock_sync(
         raise ValueError("clock anchors do not span a measurable interval")
     rate = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, media_seconds)) / denominator
     intercept = mean_y - rate * mean_x
+    # Ported from PR #435: a least-squares fit can place its intercept
+    # slightly below zero even when every measured media position is
+    # non-negative. Keep the calibrated interval's first mapped position
+    # physically valid, then re-check the residual bound (below) against
+    # the constrained fit.
+    intercept = max(0.0, intercept)
     if not math.isfinite(rate) or rate <= 0:
         raise ValueError("measured clock rate must be positive and finite")
 

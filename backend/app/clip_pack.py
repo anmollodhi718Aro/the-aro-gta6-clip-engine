@@ -135,10 +135,18 @@ def map_candidates_to_media(
             renderable = False
             note = f"duration exceeds the {MAX_CLIP_SECONDS:g}-second renderer limit"
 
+        # Ported from PR #434: bool is an int subclass, so int(True) == 1
+        # would silently accept a JSON boolean as candidate metadata.
+        raw_score = candidate.get("score", 0)
+        raw_peak_message_count = candidate.get("peak_message_count", 0)
+        if isinstance(raw_score, bool) or isinstance(raw_peak_message_count, bool):
+            raise ValueError(
+                f"candidate {index} has invalid score or peak_message_count"
+            )
         mapped.append({
             "source_id": candidate_source,
-            "score": int(candidate.get("score", 0)),
-            "peak_message_count": int(candidate.get("peak_message_count", 0)),
+            "score": int(raw_score),
+            "peak_message_count": int(raw_peak_message_count),
             "peak_window_start": str(candidate.get("peak_window_start", "")),
             "clip_start_utc": start.isoformat(),
             "clip_end_utc": end.isoformat(),
@@ -248,6 +256,14 @@ def main() -> int:
         payload = json.loads(args.plan.read_text(encoding="utf-8"))
         if not isinstance(payload, dict) or not isinstance(payload.get("candidates"), list):
             raise ValueError("plan must be an object containing a candidates array")
+        # Ported from PR #426: preserve the plan source_id type. Coercing
+        # with str(...) silently turned a numeric ID into a different
+        # string identity; a provided source_id must be a non-empty string.
+        plan_source_id = payload.get("source_id")
+        if plan_source_id is not None and (
+            not isinstance(plan_source_id, str) or not plan_source_id.strip()
+        ):
+            raise ValueError("plan source_id must be a non-empty string when provided")
         if args.clock_anchors_json:
             sync = load_clock_sync(
                 args.clock_anchors_json,
@@ -256,12 +272,12 @@ def main() -> int:
             )
             rows = map_candidates_to_media(
                 payload["candidates"], clock_sync=sync,
-                source_id=str(payload.get("source_id") or ""),
+                source_id=plan_source_id,
             )
         else:
             rows = map_candidates_to_media(
                 payload["candidates"], args.media_origin_utc,
-                source_id=str(payload.get("source_id") or ""),
+                source_id=plan_source_id,
             )
         csv_path, markdown_path = write_clip_pack(rows, args.output_dir)
         ready = sum(1 for row in rows if row["renderable"])

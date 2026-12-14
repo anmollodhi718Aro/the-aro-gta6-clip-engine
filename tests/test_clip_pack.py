@@ -7,7 +7,9 @@ import unittest
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
-from backend.app.clip_pack import load_clock_sync, map_candidates_to_media, write_clip_pack
+from unittest.mock import patch
+
+from backend.app.clip_pack import load_clock_sync, main, map_candidates_to_media, write_clip_pack
 from backend.app.clock_sync import ClockAnchor, fit_clock_sync
 
 
@@ -178,6 +180,41 @@ class ClipPackTests(unittest.TestCase):
                 write_clip_pack(rows, folder)
             self.assertFalse(csv_path.exists())
             self.assertEqual(markdown_path.read_text(encoding="utf-8"), "another run owns this file")
+
+    def test_rejects_boolean_integer_metadata(self) -> None:
+        for field, value in (
+            ("score", True), ("score", False),
+            ("peak_message_count", True), ("peak_message_count", False),
+        ):
+            with self.subTest(field=field, value=value):
+                candidate = self.candidate()
+                candidate[field] = value
+                with self.assertRaisesRegex(
+                    ValueError, "invalid score or peak_message_count"
+                ):
+                    map_candidates_to_media([candidate], self.origin)
+
+    def test_cli_rejects_non_string_plan_source_id_without_creating_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            plan_path = root / "plan.json"
+            output_dir = root / "clip_pack"
+            plan_path.write_text(json.dumps({
+                "source_id": 123,
+                "candidates": [self.candidate()],
+            }), encoding="utf-8")
+            with patch("sys.argv", [
+                "clip-pack", str(plan_path),
+                "--media-origin-utc", self.origin.isoformat(),
+                "--output-dir", str(output_dir),
+            ]), patch("sys.stderr") as stderr:
+                result = main()
+            self.assertEqual(result, 2)
+            stderr_text = "".join(
+                call.args[0] for call in stderr.write.call_args_list
+            )
+            self.assertIn("plan source_id must be a non-empty string", stderr_text)
+            self.assertFalse(output_dir.exists())
 
 
 if __name__ == "__main__":

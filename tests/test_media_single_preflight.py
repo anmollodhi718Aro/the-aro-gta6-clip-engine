@@ -189,6 +189,34 @@ class MediaSinglePreflightTests(unittest.TestCase):
         with patch("sys.argv", ["media_single_preflight", str(self.video), "--output", str(output)]):
             self.assertEqual(main(), 2)
 
+    @patch("backend.app.media_single_preflight.subprocess.run")
+    def test_reports_audio_stream_metadata(self, run):
+        run.return_value = SimpleNamespace(stdout=json.dumps({
+            "format": {"duration": "10", "format_name": "mp4"},
+            "streams": [
+                {"codec_type": "video", "codec_name": "h264", "width": 1280, "height": 720},
+                {"codec_type": "audio", "codec_name": "aac", "channels": 2, "sample_rate": "48000"},
+            ],
+        }))
+        report = inspect_one_video(self.video)
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(
+            report["audio_streams"],
+            [{"codec": "aac", "channels": 2, "sample_rate": "48000"}],
+        )
+
+    @patch("backend.app.media_single_preflight.subprocess.run")
+    def test_reports_empty_audio_stream_list_without_failing_video_preflight(self, run):
+        run.return_value = SimpleNamespace(stdout=json.dumps({
+            "format": {"duration": "10", "format_name": "mp4"},
+            "streams": [
+                {"codec_type": "video", "codec_name": "h264", "width": 1280, "height": 720},
+            ],
+        }))
+        report = inspect_one_video(self.video)
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["audio_streams"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
