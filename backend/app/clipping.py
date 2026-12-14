@@ -111,6 +111,11 @@ def render_clip(
     ):
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{name} must be a non-empty executable name or path")
+        # Ported from PR #429 (extended to ffprobe too): a NUL byte can
+        # never appear in an executable path; reject it with a clear
+        # ValueError before any subprocess call.
+        if "\x00" in value:
+            raise ValueError(f"{name} must not contain NUL characters")
 
     source = Path(input_path).expanduser()
     if not source.is_absolute():
