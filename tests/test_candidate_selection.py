@@ -98,6 +98,41 @@ class LoadSelectedCandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "could not be read"):
             load_selected_candidate("/nonexistent/candidates.csv", 1)
 
+    def test_csv_path_must_be_nonempty_str_or_path(self) -> None:
+        for bad in (None, 123, "", "   ", ["candidates.csv"]):
+            with self.assertRaisesRegex(ValueError, "candidate CSV path"):
+                load_selected_candidate(bad, 1)  # type: ignore[arg-type]
+
+    def test_rejects_characters_after_a_closed_quoted_field(self) -> None:
+        # Ported from PR #387: strict parsing must reject a malformed later
+        # row even when the selected row appeared earlier.
+        path = self.write_csv(
+            HEADER
+            + "authorized-demo,2,8,6,True\n"
+            + 'malformed,2,8,6,"True"trailing\n'
+        )
+        with self.assertRaisesRegex(ValueError, "candidate CSV could not be read"):
+            load_selected_candidate(path, 1)
+
+    def test_rejects_nul_anywhere_in_candidate_csv(self) -> None:
+        # Ported from PR #412: DictReader accepts NUL as field content, so
+        # the loader rejects it in every position, selected row or not.
+        cases = (
+            HEADER.strip() + ",notes\nsrc-1,2,8,6,true,unsafe\x00note\n",
+            HEADER.strip() + ",notes\x00\nsrc-1,2,8,6,true,ordinary note\n",
+            HEADER.strip()
+            + ",notes\nsrc-1,2,8,6,true,selected row\n"
+            + "other,10,16,6,true,unsafe\x00trailing note\n",
+            HEADER.strip()
+            + ',notes\nsrc-1,2,8,6,true,"first line\nunsafe\x00second line"\n',
+            HEADER + "sr\x00c-1,2,8,6,true\n",
+        )
+        for text in cases:
+            with self.assertRaisesRegex(
+                ValueError, "candidate CSV could not be read: NUL character found"
+            ):
+                load_selected_candidate(self.write_csv(text), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
