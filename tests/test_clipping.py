@@ -25,6 +25,104 @@ class ClipRenderTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 render_clip(source, Path(folder) / "clip.mp4", 0, 2, rights_confirmed=False)
 
+    def test_rejects_invalid_input_and_output_path_arguments(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "source.mov"
+            source.write_bytes(b"synthetic")
+            with patch("backend.app.clipping.subprocess.run") as run:
+                for invalid in (None, 7, [], {}, "", "   "):
+                    with self.subTest(argument="input_path", value=repr(invalid)):
+                        with self.assertRaisesRegex(
+                            ValueError, "input_path must be a non-empty"
+                        ):
+                            render_clip(
+                                invalid, root / "clip.mp4", 0, 2,
+                                rights_confirmed=True,
+                            )
+                    with self.subTest(argument="output_path", value=repr(invalid)):
+                        with self.assertRaisesRegex(
+                            ValueError, "output_path must be a non-empty"
+                        ):
+                            render_clip(
+                                source, invalid, 0, 2, rights_confirmed=True
+                            )
+                run.assert_not_called()
+
+    def test_rejects_invalid_binary_arguments_before_any_process(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "source.mov"
+            source.write_bytes(b"synthetic")
+            with patch("backend.app.clipping.subprocess.run") as run:
+                for invalid in ("", "   ", None, 7, Path("ffmpeg")):
+                    with self.subTest(ffmpeg_binary=repr(invalid)):
+                        with self.assertRaisesRegex(
+                            ValueError, "ffmpeg_binary must be a non-empty"
+                        ):
+                            render_clip(
+                                source, root / "clip.mp4", 0, 2,
+                                rights_confirmed=True, ffmpeg_binary=invalid,
+                            )
+                    with self.subTest(ffprobe_binary=repr(invalid)):
+                        with self.assertRaisesRegex(
+                            ValueError, "ffprobe_binary must be a non-empty"
+                        ):
+                            render_clip(
+                                source, root / "clip.mp4", 0, 2,
+                                rights_confirmed=True, ffprobe_binary=invalid,
+                            )
+                run.assert_not_called()
+            self.assertFalse((root / "clip.mp4").exists())
+
+    def test_rejects_dangling_symlink_output_without_creating_target(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "source.mov"
+            source.write_bytes(b"synthetic")
+            outside = root / "outside"
+            outside.mkdir()
+            target = outside / "redirected.mp4"
+            output = root / "clip.mp4"
+            try:
+                output.symlink_to(target)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            with patch("backend.app.clipping.subprocess.run") as run:
+                with self.assertRaisesRegex(FileExistsError, "symbolic link"):
+                    render_clip(source, output, 0, 2, rights_confirmed=True)
+            self.assertTrue(output.is_symlink())
+            self.assertFalse(target.exists())
+            run.assert_not_called()
+
+    def test_rejects_output_symlink_created_during_parent_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "source.mov"
+            source.write_bytes(b"synthetic")
+            output = root / "clip.mp4"
+            outside = root / "outside"
+            outside.mkdir()
+            target = outside / "redirected.mp4"
+            original_resolve = Path.resolve
+
+            def create_symlink_during_parent_resolution(path, *args, **kwargs):
+                if path == root and not output.is_symlink():
+                    try:
+                        output.symlink_to(target)
+                    except (OSError, NotImplementedError):
+                        self.skipTest("symlink creation is unavailable")
+                return original_resolve(path, *args, **kwargs)
+
+            with patch.object(
+                Path, "resolve", new=create_symlink_during_parent_resolution
+            ), patch("backend.app.clipping.subprocess.run") as run:
+                with self.assertRaisesRegex(FileExistsError, "symbolic link"):
+                    render_clip(source, output, 0, 2, rights_confirmed=True)
+            self.assertTrue(output.is_symlink())
+            self.assertFalse(target.exists())
+            run.assert_not_called()
+
     def test_rejects_invalid_duration(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "source.mov"
