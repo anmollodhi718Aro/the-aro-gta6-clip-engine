@@ -273,6 +273,22 @@ class LoadSelectedCandidateTests(unittest.TestCase):
         self.assertEqual(candidate["end_seconds"], 8.0)
         self.assertEqual(candidate["duration_seconds"], 6.0)
 
+    def test_accepts_blank_line_inside_quoted_optional_field(self) -> None:
+        # Ported from PR #404: a quoted optional notes field containing
+        # CRLF line endings and an empty physical line between
+        # paragraphs is one valid record, not a blank CSV row.
+        path = self.write_csv(
+            "source_id,start_seconds,end_seconds,duration_seconds,renderable,notes\r\n"
+            'authorized-demo,2,8,6,True,"first paragraph\r\n'
+            "\r\n"
+            'second paragraph"\r\n'
+        )
+        candidate = load_selected_candidate(path, 1)
+        self.assertEqual(candidate["source_id"], "authorized-demo")
+        self.assertEqual(candidate["start_seconds"], 2.0)
+        self.assertEqual(candidate["end_seconds"], 8.0)
+        self.assertEqual(candidate["duration_seconds"], 6.0)
+
 
 if __name__ == "__main__":
     unittest.main()
