@@ -313,6 +313,29 @@ class ClipRenderTests(unittest.TestCase):
             with self.assertRaisesRegex(ClipRenderError, "ffprobe executable not found"):
                 probe_source_duration("source.mov")
 
+    def test_probe_source_duration_reports_timeout(self) -> None:
+        with patch(
+            "backend.app.clipping.subprocess.run",
+            side_effect=subprocess.TimeoutExpired("ffprobe", 30),
+        ):
+            with self.assertRaisesRegex(ClipRenderError, "ffprobe timed out"):
+                probe_source_duration("source.mov")
+
+    def test_probe_source_duration_rejects_bad_duration_output(self) -> None:
+        for output in ("", "not-a-number", "nan", "inf", "-inf", "0", "-1"):
+            bad = subprocess.CompletedProcess([], 0, stdout=output, stderr="")
+            with self.subTest(output=output), patch(
+                "backend.app.clipping.subprocess.run", return_value=bad
+            ):
+                with self.assertRaises(ClipRenderError):
+                    probe_source_duration("source.mov")
+
+    def test_probe_source_duration_reports_invalid_media_detail(self) -> None:
+        error = subprocess.CalledProcessError(1, ["ffprobe"], stderr="invalid data\n")
+        with patch("backend.app.clipping.subprocess.run", side_effect=error):
+            with self.assertRaisesRegex(ClipRenderError, "invalid data"):
+                probe_source_duration("source.mov")
+
     def test_rejects_symlink_source(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "target.mov"
