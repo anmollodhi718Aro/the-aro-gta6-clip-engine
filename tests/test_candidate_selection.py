@@ -64,6 +64,18 @@ class LoadSelectedCandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "blank or duplicate"):
             load_selected_candidate(path, 1)
 
+    def test_rejects_duplicate_required_header_before_row_mapping(self) -> None:
+        # Ported from PR #399: a duplicate required header at the start
+        # must be rejected before DictReader can overwrite an earlier
+        # value with the shadow column.
+        path = self.write_csv(
+            "source_id,source_id,start_seconds,end_seconds,"
+            "duration_seconds,renderable\n"
+            "authorized-demo,shadow-source,2,8,6,True\n"
+        )
+        with self.assertRaisesRegex(ValueError, "blank or duplicate"):
+            load_selected_candidate(path, 1)
+
     def test_extra_cells_rejected_even_after_selected_row(self) -> None:
         path = self.write_csv(HEADER + GOOD + "src-2,0,5,5,true,extra\n")
         with self.assertRaisesRegex(ValueError, "more values"):
