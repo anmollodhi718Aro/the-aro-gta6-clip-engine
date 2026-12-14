@@ -18,16 +18,44 @@ from typing import Any
 from .clipping import MAX_CLIP_SECONDS
 
 
-def _reject_nul_candidate_csv_lines(handle):
-    """Reject NUL characters while streaming the complete candidate CSV.
+def _strict_candidate_csv_lines(handle):
+    """Stream candidate CSV lines, rejecting NUL and malformed quoting.
 
-    DictReader accepts NUL as ordinary field content (ported from PR #412).
-    Check each physical line before CSV parsing so headers, selected rows,
-    unselected trailing rows, and multiline quoted fields all fail closed.
+    DictReader accepts NUL as ordinary field content (ported from PR #412),
+    and even with strict=True it accepts a quote embedded in an unquoted
+    field (ported from PR #388). Check each physical line before CSV parsing
+    so headers, selected rows, unselected trailing rows, and multiline
+    quoted fields all fail closed, without reading the whole file at once.
+    Properly quoted fields, escaped double quotes, and multiline quoted
+    fields remain valid.
     """
+    state = "field_start"
     for line in handle:
         if "\x00" in line:
             raise csv.Error("NUL character found in candidate CSV")
+        for character in line:
+            if state == "field_start":
+                if character == '"':
+                    state = "quoted"
+                elif character == "," or character in "\r\n":
+                    state = "field_start"
+                else:
+                    state = "unquoted"
+            elif state == "unquoted":
+                if character == '"':
+                    raise csv.Error("quote found inside an unquoted candidate field")
+                if character == "," or character in "\r\n":
+                    state = "field_start"
+            elif state == "quoted":
+                if character == '"':
+                    state = "after_quote"
+            else:  # after_quote
+                if character == '"':
+                    state = "quoted"
+                elif character == "," or character in "\r\n":
+                    state = "field_start"
+                else:
+                    raise csv.Error("unexpected character after a closing candidate quote")
         yield line
 
 
@@ -57,7 +85,7 @@ def load_selected_candidate(csv_path: str | Path, row_number: int) -> dict[str, 
             # with DictReader's overflow-cell bucket.
             extra_fields_key = object()
             reader = csv.DictReader(
-                _reject_nul_candidate_csv_lines(handle),
+                _strict_candidate_csv_lines(handle),
                 restkey=extra_fields_key,
                 restval=None,
                 strict=True,

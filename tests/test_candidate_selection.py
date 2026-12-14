@@ -134,5 +134,27 @@ class LoadSelectedCandidateTests(unittest.TestCase):
                 load_selected_candidate(self.write_csv(text), 1)
 
 
+    def test_rejects_quote_inside_unquoted_field_anywhere(self) -> None:
+        # Ported from PR #388: strict=True still accepts sr"c-1, so the
+        # streaming lexical guard rejects it in selected and trailing rows.
+        cases = (
+            HEADER + 'sr"c-1,10,40,30,true\n',
+            HEADER + GOOD + 'sr"c-2,0,5,5,true\n',
+            HEADER.strip() + ',notes\nsrc-1,10,40,30,true,ab"cd\n',
+        )
+        for text in cases:
+            with self.assertRaisesRegex(
+                ValueError, "quote found inside an unquoted candidate field"
+            ):
+                load_selected_candidate(self.write_csv(text), 1)
+
+    def test_valid_quoted_escaped_and_multiline_fields_still_pass(self) -> None:
+        path = self.write_csv(
+            HEADER.strip()
+            + ',notes\n"src-1",10,40,30,true,"say ""hi""\nsecond line"\n'
+        )
+        self.assertEqual(load_selected_candidate(path, 1)["source_id"], "src-1")
+
+
 if __name__ == "__main__":
     unittest.main()
