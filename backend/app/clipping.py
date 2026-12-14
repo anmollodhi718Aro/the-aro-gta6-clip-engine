@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 from .render_validation import verify_rendered_media
+from .source_snapshot import SnapshotError, create_verified_snapshot, verify_snapshot
 
 
 MAX_CLIP_SECONDS = 180.0
@@ -114,14 +115,47 @@ def render_clip(
     if duration > MAX_CLIP_SECONDS:
         raise ValueError(f"clip duration cannot exceed {MAX_CLIP_SECONDS:g} seconds")
 
-    media_duration = probe_source_duration(source, ffprobe_binary)
+    # Probe and render consume one verified snapshot of the source, never
+    # the original path twice (PR #386 stable-snapshot rule): a swap of the
+    # original between probe and FFmpeg cannot change what gets rendered.
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        snapshot = create_verified_snapshot(source, destination.parent)
+    except SnapshotError as exc:
+        raise ClipRenderError(
+            "input media changed during rendering; clip not published"
+        ) from exc
+    except OSError as exc:
+        raise ClipRenderError(f"could not snapshot the source media: {exc}") from exc
+    try:
+        return _render_from_snapshot(
+            source, source_identity, snapshot, destination,
+            start_seconds, end_seconds, duration,
+            ffmpeg_binary=ffmpeg_binary, ffprobe_binary=ffprobe_binary,
+            vertical=vertical,
+        )
+    finally:
+        snapshot.path.unlink(missing_ok=True)
+
+
+def _render_from_snapshot(
+    source, source_identity, snapshot, destination,
+    start_seconds, end_seconds, duration, *,
+    ffmpeg_binary, ffprobe_binary, vertical,
+) -> Path:
+    media_duration = probe_source_duration(snapshot.path, ffprobe_binary)
     _require_unchanged_source(source, source_identity)
+    try:
+        verify_snapshot(snapshot)
+    except SnapshotError as exc:
+        raise ClipRenderError(
+            "input media changed during rendering; clip not published"
+        ) from exc
     if end_seconds > media_duration:
         raise ValueError(
             f"clip end {end_seconds:g}s exceeds source media duration {media_duration:g}s"
         )
 
-    destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{destination.stem}-", suffix=".mp4", dir=destination.parent
     )
@@ -136,7 +170,7 @@ def render_clip(
         "-loglevel", "error",
         "-n",
         "-ss", f"{start_seconds:.3f}",
-        "-i", str(source),
+        "-i", str(snapshot.path),
         "-t", f"{duration:.3f}",
     ]
 
@@ -190,6 +224,12 @@ def render_clip(
             raise ClipRenderError(f"rendered output failed media validation: {exc}") from exc
 
         _require_unchanged_source(source, source_identity)
+        try:
+            verify_snapshot(snapshot)
+        except SnapshotError as exc:
+            raise ClipRenderError(
+                "input media changed during rendering; clip not published"
+            ) from exc
         try:
             os.link(temporary_output, destination)
         except FileExistsError:

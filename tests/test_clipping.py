@@ -244,6 +244,32 @@ class ClipRenderTests(unittest.TestCase):
             run.assert_not_called()
             self.assertFalse((Path(folder) / "clip.mp4").exists())
 
+    def test_probe_and_ffmpeg_consume_same_verified_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.mov"
+            output = Path(folder) / "clip.mp4"
+            source.write_bytes(b"synthetic media bytes")
+            seen = {}
+
+            def recording_probe(path, binary="ffprobe"):
+                seen["probe"] = Path(path)
+                seen["probe_bytes"] = Path(path).read_bytes()
+                return 3600.0
+
+            def fake_ffmpeg(command, **kwargs):
+                seen["ffmpeg_input"] = Path(command[command.index("-i") + 1])
+                Path(command[-1]).write_bytes(b"synthetic mp4")
+
+            with patch("backend.app.clipping.probe_source_duration", side_effect=recording_probe), patch(
+                "backend.app.clipping.subprocess.run", side_effect=fake_ffmpeg
+            ), patch("backend.app.clipping.verify_rendered_media"):
+                render_clip(source, output, 0, 2, rights_confirmed=True)
+            self.assertEqual(seen["probe"], seen["ffmpeg_input"])
+            self.assertNotEqual(seen["probe"], source)
+            self.assertEqual(seen["probe_bytes"], b"synthetic media bytes")
+            self.assertFalse(seen["probe"].exists())  # snapshot cleaned up
+            self.assertFalse(list(Path(folder).glob(".aro-source-snapshot-*")))
+
     def test_source_mutated_during_ffmpeg_is_never_published(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "source.mov"
