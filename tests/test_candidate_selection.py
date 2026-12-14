@@ -191,6 +191,37 @@ class LoadSelectedCandidateTests(unittest.TestCase):
         self.assertEqual(candidate["end_seconds"], 8.0)
         self.assertEqual(candidate["duration_seconds"], 6.0)
 
+    def test_accepts_escaped_quote_before_embedded_lf_and_crlf(self) -> None:
+        # Ported from PR #392: a doubled quote inside a quoted optional
+        # field, followed by embedded LF then CRLF, is valid content.
+        header = HEADER.strip() + ",notes\r\n"
+        path = self.write_csv(
+            header
+            + 'authorized-demo,2,8,6,True,"quoted ""moment""\n'
+            + "continues here\r\n"
+            + 'and ends safely"\r\n'
+        )
+        candidate = load_selected_candidate(path, 1)
+        self.assertEqual(candidate["source_id"], "authorized-demo")
+        self.assertEqual(candidate["start_seconds"], 2.0)
+        self.assertEqual(candidate["end_seconds"], 8.0)
+        self.assertEqual(candidate["duration_seconds"], 6.0)
+
+    def test_rejects_malformed_quotes_in_header_cells(self) -> None:
+        # Ported from PR #393: the lexical guard also covers the header
+        # row, both a quote inside an unquoted header cell and trailing
+        # text after a closing quote in a quoted header cell.
+        for header in (
+            'source_id",start_seconds,end_seconds,duration_seconds,renderable\n',
+            '"source_id"trailing,start_seconds,end_seconds,duration_seconds,renderable\n',
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "candidate CSV could not be read"
+            ):
+                load_selected_candidate(
+                    self.write_csv(header + "authorized-demo,2,8,6,True\n"), 1
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
