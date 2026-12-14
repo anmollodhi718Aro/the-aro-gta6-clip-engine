@@ -247,6 +247,20 @@ class LoadSelectedCandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "blank or duplicate"):
             load_selected_candidate(path, 1)
 
+    def test_accepts_escaped_quote_and_comma_in_optional_header_cell(self) -> None:
+        # Ported from PR #396: a valid optional header cell containing a
+        # doubled-quote escape and an embedded comma, plus a data value
+        # with a comma and escaped quotes, remains accepted.
+        path = self.write_csv(
+            '"source_id","start_seconds","end_seconds","duration_seconds","renderable","notes""label,extra"\n'
+            '"authorized-demo",2,8,6,True,"a value with, comma and ""escaped quotes"""\n'
+        )
+        candidate = load_selected_candidate(path, 1)
+        self.assertEqual(candidate["source_id"], "authorized-demo")
+        self.assertEqual(candidate["start_seconds"], 2.0)
+        self.assertEqual(candidate["end_seconds"], 8.0)
+        self.assertEqual(candidate["duration_seconds"], 6.0)
+
 
 if __name__ == "__main__":
     unittest.main()
