@@ -155,6 +155,29 @@ class LoadSelectedCandidateTests(unittest.TestCase):
         )
         self.assertEqual(load_selected_candidate(path, 1)["source_id"], "src-1")
 
+    def test_rejects_unclosed_quote_in_later_row_after_selected_row(self) -> None:
+        # Ported from PR #389: an unterminated quoted field in a later row
+        # must invalidate the complete CSV even when row 1 was selected.
+        header = HEADER.strip() + ",notes\r\n"
+        path = self.write_csv(
+            header
+            + 'authorized-demo,2,8,6,True,"valid note"\r\n'
+            + 'later-candidate,9,15,6,True,"unfinished note\r\n'
+        )
+        with self.assertRaisesRegex(ValueError, "candidate CSV could not be read"):
+            load_selected_candidate(path, 1)
+
+    def test_accepts_embedded_crlf_inside_a_quoted_optional_field(self) -> None:
+        # Ported from PR #389: CRLF inside a valid quoted field is content,
+        # not a row boundary.
+        header = HEADER.strip() + ",notes\r\n"
+        path = self.write_csv(
+            header + 'authorized-demo,2,8,6,True,"first line\r\nsecond line"\r\n'
+        )
+        candidate = load_selected_candidate(path, 1)
+        self.assertEqual(candidate["source_id"], "authorized-demo")
+        self.assertEqual(candidate["duration_seconds"], 6.0)
+
 
 if __name__ == "__main__":
     unittest.main()
