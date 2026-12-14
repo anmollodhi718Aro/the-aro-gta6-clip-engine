@@ -18,6 +18,19 @@ from typing import Any
 from .clipping import MAX_CLIP_SECONDS
 
 
+def _reject_nul_candidate_csv_lines(handle):
+    """Reject NUL characters while streaming the complete candidate CSV.
+
+    DictReader accepts NUL as ordinary field content (ported from PR #412).
+    Check each physical line before CSV parsing so headers, selected rows,
+    unselected trailing rows, and multiline quoted fields all fail closed.
+    """
+    for line in handle:
+        if "\x00" in line:
+            raise csv.Error("NUL character found in candidate CSV")
+        yield line
+
+
 def load_selected_candidate(csv_path: str | Path, row_number: int) -> dict[str, Any]:
     """Load one explicitly numbered, review-ready candidate from a clip-pack CSV.
 
@@ -26,8 +39,12 @@ def load_selected_candidate(csv_path: str | Path, row_number: int) -> dict[str, 
     """
     if isinstance(row_number, bool) or not isinstance(row_number, int) or row_number < 1:
         raise ValueError("candidate row must be a positive one-based integer")
-    path = Path(csv_path).expanduser()
+    if not isinstance(csv_path, (str, Path)) or (
+        isinstance(csv_path, str) and not csv_path.strip()
+    ):
+        raise ValueError("candidate CSV path must be a non-empty string or pathlib.Path")
     try:
+        path = Path(csv_path).expanduser()
         # Accept an optional UTF-8 BOM from spreadsheet exports while keeping
         # the generated clip-pack CSV format unchanged.
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
@@ -40,7 +57,7 @@ def load_selected_candidate(csv_path: str | Path, row_number: int) -> dict[str, 
             # with DictReader's overflow-cell bucket.
             extra_fields_key = object()
             reader = csv.DictReader(
-                handle,
+                _reject_nul_candidate_csv_lines(handle),
                 restkey=extra_fields_key,
                 restval=None,
                 strict=True,
