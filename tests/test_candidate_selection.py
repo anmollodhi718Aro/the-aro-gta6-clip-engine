@@ -223,5 +223,30 @@ class LoadSelectedCandidateTests(unittest.TestCase):
                 )
 
 
+    def test_accepts_valid_quoted_required_header_cells(self) -> None:
+        # Ported from PR #394: correctly quoted required header cells
+        # decode to the same column names and remain accepted.
+        path = self.write_csv(
+            '"source_id","start_seconds","end_seconds","duration_seconds","renderable"\n'
+            '"authorized-demo",2,8,6,True\n'
+        )
+        candidate = load_selected_candidate(path, 1)
+        self.assertEqual(candidate["source_id"], "authorized-demo")
+        self.assertEqual(candidate["start_seconds"], 2.0)
+        self.assertEqual(candidate["end_seconds"], 8.0)
+        self.assertEqual(candidate["duration_seconds"], 6.0)
+
+    def test_rejects_duplicate_optional_headers_after_unquoting(self) -> None:
+        # Ported from PR #395: a quoted and an unquoted optional header
+        # decode to the same name, so duplicate detection must reject
+        # them before DictReader can overwrite one metadata value.
+        path = self.write_csv(
+            HEADER.strip() + ',"notes",notes\n'
+            "authorized-demo,2,8,6,True,first note,second note\n"
+        )
+        with self.assertRaisesRegex(ValueError, "blank or duplicate"):
+            load_selected_candidate(path, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
