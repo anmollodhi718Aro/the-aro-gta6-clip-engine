@@ -98,6 +98,8 @@ def _validate_source_url(source_url: str) -> str:
         hostname = parsed.hostname
         # Accessing .port raises for a non-numeric or out-of-range port.
         parsed.port
+        if parsed.netloc.endswith(":"):
+            raise ValueError("source_url must be an http(s) URL")
     except ValueError:
         raise ValueError("source_url must be an http(s) URL") from None
     if (
@@ -113,12 +115,35 @@ def _validate_source_url(source_url: str) -> str:
 
 
 def _time(value: str | datetime) -> datetime:
-    parsed = value if isinstance(value, datetime) else datetime.fromisoformat(
-        value.replace("Z", "+00:00")
-    )
+    # Reject coerced/falsey values (0, False, "", lists) with ValueError
+    # instead of AttributeError or silently treating them as "now"/absent
+    # (draft PRs #367/#371).
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    else:
+        raise ValueError("timestamp must be ISO text or a datetime")
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError("timestamps must include a timezone")
     return parsed
+
+
+def _required_text(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a non-empty string")
+    return value.strip()
+
+
+def _scope_strings(value: Any, field: str) -> list[str]:
+    # A bare string is iterable character-by-character: platforms="youtube"
+    # used to register single-letter platforms. Only real collections of
+    # non-empty strings are accepted (draft PRs #356/#361).
+    if not isinstance(value, (list, tuple, set, frozenset)):
+        raise ValueError(f"{field} must be a collection of strings")
+    if any(not isinstance(item, str) or not item.strip() for item in value):
+        raise ValueError(f"{field} must contain non-empty strings")
+    return [item.strip().lower() for item in value]
 
 
 class SourceRightsRegistry:
@@ -168,30 +193,40 @@ class SourceRightsRegistry:
             """)
 
     def register(self, record: dict[str, Any], *, actor: str = "operator") -> None:
+        if not isinstance(record, dict):
+            raise ValueError("rights record must be an object")
         required = ("source_id", "source_url", "grantor", "evidence_ref",
                     "allowed_uses", "platforms", "valid_from")
-        missing = [key for key in required if not record.get(key)]
+        missing = [key for key in required
+                   if record.get(key) is None or record.get(key) == ""]
         if missing:
             raise ValueError("missing required rights fields: " + ", ".join(missing))
-        if not actor.strip():
-            raise ValueError("actor is required")
-        uses = frozenset(str(x).strip().lower() for x in record["allowed_uses"])
+        actor = _required_text(actor, "actor")
+        uses = frozenset(_scope_strings(record["allowed_uses"], "allowed_uses"))
         if not uses or not uses.issubset(ALLOWED_USES):
             raise ValueError("allowed_uses must contain only analyze, edit, publish")
-        platforms = sorted({str(x).strip().lower() for x in record["platforms"] if str(x).strip()})
+        platforms = sorted(set(_scope_strings(record["platforms"], "platforms")))
         if not platforms:
             raise ValueError("at least one permitted platform is required")
-        source_url = _validate_source_url(str(record["source_url"]))
+        for field in ("attribution", "disclosure"):
+            if field in record and not isinstance(record[field], str):
+                raise ValueError(f"{field} must be a string")
+        source_url = _validate_source_url(
+            _required_text(record["source_url"], "source_url"))
         values = (
-            str(record["source_id"]).strip(), source_url, str(record["grantor"]).strip(),
-            str(record["evidence_ref"]).strip(), json.dumps(sorted(uses)),
-            json.dumps(platforms), str(record.get("attribution", "")).strip(),
-            str(record.get("disclosure", "")).strip(), _time(record["valid_from"]).isoformat(),
-            _time(record["expires_at"]).isoformat() if record.get("expires_at") else None,
+            _required_text(record["source_id"], "source_id"), source_url,
+            _required_text(record["grantor"], "grantor"),
+            _required_text(record["evidence_ref"], "evidence_ref"),
+            json.dumps(sorted(uses)),
+            json.dumps(platforms), record.get("attribution", "").strip(),
+            record.get("disclosure", "").strip(),
+            _time(record["valid_from"]).isoformat(),
+            # An explicit falsey expires_at ("", False, 0) is invalid, not
+            # "no expiry"; only an absent/None value means open-ended.
+            _time(record["expires_at"]).isoformat()
+            if record.get("expires_at") is not None else None,
             None,
         )
-        if not all(values[:4]):
-            raise ValueError("source_id, grantor, and evidence_ref must be non-empty")
         if values[9] and _time(values[9]) <= _time(values[8]):
             raise ValueError("expires_at must be later than valid_from")
         with self._connect() as db:
@@ -201,6 +236,16 @@ class SourceRightsRegistry:
                     values,
                 )
             except sqlite3.IntegrityError as exc:
+                # Translate only a primary/unique-key collision. Other
+                # integrity failures (trigger, NOT NULL, FK) are a different
+                # database problem and keep their original exception
+                # (draft PRs #356/#358).
+                duplicate_codes = {
+                    sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY,
+                    sqlite3.SQLITE_CONSTRAINT_UNIQUE,
+                }
+                if getattr(exc, "sqlite_errorcode", None) not in duplicate_codes:
+                    raise
                 # Append-only: a duplicate source_id must never overwrite a
                 # grant or clear revoked_at. A renewed grant gets a new
                 # versioned source_id (draft PR #299, batch 56).
@@ -223,14 +268,14 @@ class SourceRightsRegistry:
     def authorize(self, source_id: str, use: str, platform: str,
                   *, at: datetime | None = None) -> dict[str, Any]:
         """Return the grant metadata or raise PermissionError; unknown is blocked."""
-        if use not in ALLOWED_USES:
+        if not isinstance(use, str) or use not in ALLOWED_USES:
             raise ValueError(f"unsupported use: {use}")
-        if not source_id.strip() or not platform.strip():
-            raise ValueError("source_id and platform are required")
+        source_id = _required_text(source_id, "source_id")
+        platform = _required_text(platform, "platform")
         with self._connect() as db:
             row = db.execute("SELECT * FROM source_rights WHERE source_id=?",
                              (source_id,)).fetchone()
-        now = _time(at or datetime.now(timezone.utc))
+        now = _time(datetime.now(timezone.utc) if at is None else at)
         if row is None:
             raise PermissionError(f"no recorded rights for source {source_id}")
         if row["revoked_at"] and now >= _time(row["revoked_at"]):
@@ -251,9 +296,9 @@ class SourceRightsRegistry:
 
     def revoke(self, source_id: str, *, actor: str,
                at: datetime | None = None) -> bool:
-        if not source_id.strip() or not actor.strip():
-            raise ValueError("source_id and actor are required")
-        when = _time(at or datetime.now(timezone.utc)).isoformat()
+        source_id = _required_text(source_id, "source_id")
+        actor = _required_text(actor, "actor")
+        when = _time(datetime.now(timezone.utc) if at is None else at).isoformat()
         with self._connect() as db:
             cur = db.execute("UPDATE source_rights SET revoked_at=? "
                              "WHERE source_id=? AND revoked_at IS NULL",
@@ -266,6 +311,7 @@ class SourceRightsRegistry:
             return cur.rowcount == 1
 
     def audit_events(self, source_id: str) -> list[dict[str, str]]:
+        source_id = _required_text(source_id, "source_id")
         with self._connect() as db:
             rows = db.execute("""
                 SELECT action, actor, occurred_at, details_json
