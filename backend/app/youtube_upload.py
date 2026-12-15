@@ -19,6 +19,11 @@ later mutation of the source path cannot swap what YouTube receives.
 Batch 53 (draft PRs #93/#108): the in-memory payload is bounded by a
 256 MiB default ceiling (--max-upload-bytes), enforced by stat preflight
 and again incrementally while reading, so source growth cannot bypass it.
+Batch 54 (draft PR #295): isolated destination profiles map one profile
+name to one Google subject + exact channel ID, with a profile-only token
+path and profile-named approval directory, so two channels never share
+OAuth tokens or per-clip approval records. The legacy single-channel
+environment configuration remains available when no profile is selected.
 """
 from __future__ import annotations
 
@@ -27,6 +32,7 @@ import io
 import json
 import mimetypes
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -70,6 +76,145 @@ def _read_stream_with_limit(source: Any, max_upload_bytes: int) -> bytes:
             )
         chunks.append(chunk)
         total += len(chunk)
+
+
+_PROFILE_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_CHANNEL_ID_RE = re.compile(r"UC[A-Za-z0-9_-]{8,}")
+
+
+def load_destination_profile(config_path: str | Path, profile_name: str) -> dict[str, Any]:
+    """Load one non-secret destination identity; OAuth tokens stay separate.
+
+    The config maps profile names to an expected Google OIDC subject and an
+    exact YouTube channel ID only. It must never contain tokens or client
+    secrets, and it is read fail-closed: a symlinked/non-regular config,
+    malformed entries, duplicate channel IDs, or case-colliding profile
+    names (a Windows path-collision risk) all reject before any OAuth work.
+    """
+    if not isinstance(profile_name, str) or not _PROFILE_NAME_RE.fullmatch(profile_name):
+        raise ValueError(
+            "destination profile name must use 1-64 letters, numbers, "
+            "underscores or hyphens"
+        )
+    try:
+        path = Path(config_path).expanduser()
+    except (RuntimeError, ValueError) as exc:
+        raise PermissionError(
+            "destination profile configuration is missing or unreadable"
+        ) from exc
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise PermissionError(
+            "destination profile configuration is missing or unreadable"
+        ) from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise PermissionError(
+            "destination profile configuration must be a regular local file"
+        )
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PermissionError(
+            "destination profile configuration is missing or unreadable"
+        ) from exc
+    profiles = payload.get("profiles") if isinstance(payload, dict) else None
+    if not isinstance(profiles, dict) or not profiles:
+        raise PermissionError(
+            "destination configuration must contain a non-empty profiles object"
+        )
+    seen_channels: set[str] = set()
+    seen_profile_names: set[str] = set()
+    for name, item in profiles.items():
+        if not isinstance(name, str) or not _PROFILE_NAME_RE.fullmatch(name) or not isinstance(item, dict):
+            raise PermissionError("destination profile entries must be named JSON objects")
+        normalized_name = name.casefold()
+        if normalized_name in seen_profile_names:
+            raise PermissionError(
+                "destination profile names must be unique without regard to case"
+            )
+        seen_profile_names.add(normalized_name)
+        channel_id = item.get("channel_id")
+        subject = item.get("google_subject")
+        if not isinstance(channel_id, str) or not _CHANNEL_ID_RE.fullmatch(channel_id):
+            raise PermissionError(
+                f"destination profile {name!r} has an invalid YouTube channel ID"
+            )
+        if not isinstance(subject, str) or not subject.strip() or any(
+            char.isspace() for char in subject.strip()
+        ):
+            raise PermissionError(
+                f"destination profile {name!r} is missing its Google subject"
+            )
+        if channel_id in seen_channels:
+            raise PermissionError(
+                "each destination profile must map to a unique YouTube channel ID"
+            )
+        seen_channels.add(channel_id)
+    selected = profiles.get(profile_name)
+    if not isinstance(selected, dict):
+        raise PermissionError(f"unknown destination profile: {profile_name}")
+    return {
+        "profile": profile_name,
+        "google_subject": selected["google_subject"].strip(),
+        "channel_id": selected["channel_id"],
+        "token_path": path.parent / "tokens" / f"{profile_name}.json",
+    }
+
+
+def resolve_destination_identity(
+    *, config_path: Path | None, profile_name: str | None,
+    token_override: Path | None,
+) -> tuple[str, str, Path]:
+    """Resolve expected subject/channel/token for approve and upload.
+
+    Profile mode is all-or-nothing and rejects --token overrides, so one
+    channel's OAuth token can never be reused for another destination.
+    Without a profile, the legacy environment configuration is used.
+    """
+    if bool(config_path) != bool(profile_name):
+        raise PermissionError(
+            "--destination-config and --destination-profile must be supplied together"
+        )
+    if config_path and profile_name:
+        if token_override is not None:
+            raise PermissionError(
+                "--token cannot override a destination profile's isolated token path"
+            )
+        profile = load_destination_profile(config_path, profile_name)
+        return profile["google_subject"], profile["channel_id"], profile["token_path"]
+    subject = os.environ.get("ARO_YOUTUBE_OWNER_GOOGLE_SUBJECT", "").strip()
+    channel = os.environ.get("ARO_YOUTUBE_CHANNEL_ID", "").strip()
+    if not subject or not channel:
+        raise PermissionError(
+            "configure --destination-config/--destination-profile or the "
+            "legacy owner/channel environment variables"
+        )
+    return subject, channel, (token_override or Path("token.json")).expanduser()
+
+
+def validate_destination_approval_path(
+    approval_record_path: Path | None, profile_name: str | None,
+) -> None:
+    """Keep profile-mode approval records in a profile-specific directory."""
+    if profile_name is None:
+        return
+    if approval_record_path is None:
+        raise PermissionError(
+            "destination profiles require a profile-specific --approval-record path"
+        )
+    try:
+        resolved_parent = approval_record_path.expanduser().parent.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise PermissionError(
+            "approval record must be stored in a directory named for "
+            f"destination profile {profile_name!r}"
+        ) from exc
+    if resolved_parent.name != profile_name:
+        raise PermissionError(
+            "approval record must be stored in a directory named for "
+            f"destination profile {profile_name!r}"
+        )
 
 
 def load_rights_report(path: str | Path) -> dict[str, Any]:
@@ -354,6 +499,8 @@ def upload_video(
     owner_approved: bool,
     rights_confirmed: bool,
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
+    expected_google_subject: str | None = None,
+    expected_channel_id: str | None = None,
 ) -> dict[str, str]:
     # Operator + private-only gates first: reject before optional Google
     # imports, OAuth or any API call, so they fail closed even when the
@@ -370,6 +517,20 @@ def upload_video(
     # Bound the in-memory payload before any Google import/OAuth/API work:
     # validate the limit and stat-preflight the direct-call input too.
     limit = _validate_max_upload_bytes(max_upload_bytes)
+    # A caller-supplied destination identity must be complete and clean
+    # before any Google import/OAuth work; partial identity fails closed
+    # instead of silently falling back to the legacy environment pair.
+    if (expected_google_subject is None) != (expected_channel_id is None):
+        raise PermissionError(
+            "expected Google subject and channel ID must be supplied together"
+        )
+    if expected_google_subject is not None and (
+        not isinstance(expected_google_subject, str)
+        or not expected_google_subject.strip()
+        or not isinstance(expected_channel_id, str)
+        or not expected_channel_id.strip()
+    ):
+        raise PermissionError("expected destination identity is incomplete")
     direct_target = Path(video_path).expanduser()
     try:
         direct_info = direct_target.lstat()
@@ -397,10 +558,20 @@ def upload_video(
         sha256_bytes,
     )
     from .rights_registry import SourceRightsRegistry
-    expected_subject = os.environ.get("ARO_YOUTUBE_OWNER_GOOGLE_SUBJECT", "").strip()
-    expected_channel = os.environ.get("ARO_YOUTUBE_CHANNEL_ID", "").strip()
+    expected_subject = (
+        expected_google_subject
+        if expected_google_subject is not None
+        else os.environ.get("ARO_YOUTUBE_OWNER_GOOGLE_SUBJECT", "")
+    ).strip()
+    expected_channel = (
+        expected_channel_id
+        if expected_channel_id is not None
+        else os.environ.get("ARO_YOUTUBE_CHANNEL_ID", "")
+    ).strip()
     if not expected_subject or not expected_channel:
-        raise PermissionError("ARO_YOUTUBE_OWNER_GOOGLE_SUBJECT and ARO_YOUTUBE_CHANNEL_ID must be configured")
+        raise PermissionError(
+            "a verified destination profile or owner/channel configuration is required"
+        )
     oauth_client_id = _oauth_client_id(client_secrets)
     credentials = _authorize_google(client_secrets, token_path)
     youtube = build("youtube", "v3", credentials=credentials, cache_discovery=False)
@@ -481,7 +652,12 @@ def main() -> int:
     made_for_kids.add_argument("--made-for-kids", dest="made_for_kids", action="store_true")
     made_for_kids.add_argument("--not-made-for-kids", dest="made_for_kids", action="store_false")
     parser.add_argument("--client-secrets", type=Path, default=Path("client_secret.json"))
-    parser.add_argument("--token", type=Path, default=Path("token.json"))
+    parser.add_argument("--destination-config", type=Path,
+                        help="Local JSON destination map; keep it under .secrets and never commit it")
+    parser.add_argument("--destination-profile",
+                        help="Exact profile name from --destination-config")
+    parser.add_argument("--token", type=Path, default=None,
+                        help="Legacy single-channel token path; unavailable with destination profiles")
     parser.add_argument("--upload", action="store_true", help="Perform an API upload; default is dry-run only.")
     parser.add_argument("--owner-approved", action="store_true", help="Additional operator acknowledgement; not identity authentication and not a substitute for the OAuth-bound per-clip approval record.")
     parser.add_argument("--confirm-rights", action="store_true", help="Confirm that the exact local video and all included assets are cleared for this upload.")
@@ -501,6 +677,17 @@ def main() -> int:
         tags = [tag.strip() for tag in args.tags.split(",") if tag.strip()]
         if args.approve_clip and args.upload:
             raise PermissionError("--approve-clip and --upload must be separate invocations")
+        expected_subject = expected_channel = None
+        token_path = args.token or Path("token.json")
+        if args.approve_clip or args.upload:
+            expected_subject, expected_channel, token_path = resolve_destination_identity(
+                config_path=args.destination_config,
+                profile_name=args.destination_profile,
+                token_override=args.token,
+            )
+            validate_destination_approval_path(
+                args.approval_record, args.destination_profile
+            )
         video, body = validate_upload(
             args.video, args.rights_report, title=args.title,
             description=args.description, tags=tags, privacy=args.privacy,
@@ -522,13 +709,9 @@ def main() -> int:
                 verify_authenticated_channel_owner, write_owner_approval_record,
             )
             credentials = _authorize_google(
-                args.client_secrets.expanduser(), args.token.expanduser()
+                args.client_secrets.expanduser(), token_path
             )
             youtube = build("youtube", "v3", credentials=credentials, cache_discovery=False)
-            expected_subject = os.environ.get("ARO_YOUTUBE_OWNER_GOOGLE_SUBJECT", "").strip()
-            expected_channel = os.environ.get("ARO_YOUTUBE_CHANNEL_ID", "").strip()
-            if not expected_subject or not expected_channel:
-                raise PermissionError("ARO_YOUTUBE_OWNER_GOOGLE_SUBJECT and ARO_YOUTUBE_CHANNEL_ID must be configured")
             oauth_client_id = _oauth_client_id(args.client_secrets.expanduser())
             owner = verify_authenticated_channel_owner(
                 credentials, youtube, oauth_client_id=oauth_client_id,
@@ -578,7 +761,7 @@ def main() -> int:
             raise PermissionError("upload clip/source IDs must match the rights report exactly")
         result = upload_video(
             video, body, client_secrets=args.client_secrets.expanduser(),
-            token_path=args.token.expanduser(),
+            token_path=token_path,
             rights_report_path=args.rights_report.expanduser(),
             approval_record_path=args.approval_record.expanduser(),
             rights_db_path=args.rights_db.expanduser(),
@@ -587,6 +770,8 @@ def main() -> int:
             owner_approved=args.owner_approved,
             rights_confirmed=args.confirm_rights,
             max_upload_bytes=args.max_upload_bytes,
+            expected_google_subject=expected_subject,
+            expected_channel_id=expected_channel,
         )
         print(json.dumps({"status": "uploaded", **result}, indent=2))
         return 0
