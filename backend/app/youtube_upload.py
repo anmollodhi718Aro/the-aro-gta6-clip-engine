@@ -16,6 +16,9 @@ visibility is a separate owner action, never an upload mode here. Batch 52
 optional Google imports, and the exact bytes read once into memory are the
 bytes hashed against the approval and handed to the upload stream, so a
 later mutation of the source path cannot swap what YouTube receives.
+Batch 53 (draft PRs #93/#108): the in-memory payload is bounded by a
+256 MiB default ceiling (--max-upload-bytes), enforced by stat preflight
+and again incrementally while reading, so source growth cannot bypass it.
 """
 from __future__ import annotations
 
@@ -37,6 +40,36 @@ UPLOAD_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
 CHANNEL_READ_SCOPE = "https://www.googleapis.com/auth/youtube.readonly"
 OAUTH_SCOPES = ["openid", CHANNEL_READ_SCOPE, UPLOAD_SCOPE]
 DEFAULT_CATEGORY_ID = "20"  # Gaming
+DEFAULT_MAX_UPLOAD_BYTES = 256 * 1024 * 1024
+UPLOAD_READ_CHUNK_BYTES = 1024 * 1024
+
+
+def _validate_max_upload_bytes(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError("max_upload_bytes must be a positive integer")
+    return value
+
+
+def _read_stream_with_limit(source: Any, max_upload_bytes: int) -> bytes:
+    """Read a stream fully, rejecting the chunk that would exceed the limit.
+
+    The cumulative total is checked before each chunk is retained, so a
+    source that grows after the stat preflight still cannot push memory
+    past the configured ceiling.
+    """
+    limit = _validate_max_upload_bytes(max_upload_bytes)
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = source.read(UPLOAD_READ_CHUNK_BYTES)
+        if not chunk:
+            return b"".join(chunks)
+        if total + len(chunk) > limit:
+            raise ValueError(
+                f"video exceeds the configured upload limit of {limit} bytes"
+            )
+        chunks.append(chunk)
+        total += len(chunk)
 
 
 def load_rights_report(path: str | Path) -> dict[str, Any]:
@@ -123,6 +156,7 @@ def validate_upload(
     owner_approved: bool = False,
     rights_confirmed: bool = False,
     upload_requested: bool = False,
+    max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
 ) -> tuple[Path, dict[str, Any]]:
     """Validate local media, metadata, rights preflight and explicit approvals."""
     video_path_text = str(video_path)
@@ -139,6 +173,11 @@ def validate_upload(
         raise ValueError("upload input must be a regular local file")
     if video_info.st_size <= 0:
         raise ValueError("video file is empty")
+    limit = _validate_max_upload_bytes(max_upload_bytes)
+    if video_info.st_size > limit:
+        raise ValueError(
+            f"video exceeds the configured upload limit of {limit} bytes"
+        )
     mime_type, _ = mimetypes.guess_type(video.name)
     if not mime_type or not mime_type.startswith("video/"):
         raise ValueError("video path must have a recognized video file extension")
@@ -314,6 +353,7 @@ def upload_video(
     source_id: str,
     owner_approved: bool,
     rights_confirmed: bool,
+    max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
 ) -> dict[str, str]:
     # Operator + private-only gates first: reject before optional Google
     # imports, OAuth or any API call, so they fail closed even when the
@@ -326,6 +366,22 @@ def upload_video(
         raise PermissionError(
             "this uploader only permits PRIVATE staging; "
             "public visibility is a separate owner action"
+        )
+    # Bound the in-memory payload before any Google import/OAuth/API work:
+    # validate the limit and stat-preflight the direct-call input too.
+    limit = _validate_max_upload_bytes(max_upload_bytes)
+    direct_target = Path(video_path).expanduser()
+    try:
+        direct_info = direct_target.lstat()
+    except FileNotFoundError:
+        raise FileNotFoundError(
+            f"local video file does not exist: {direct_target}"
+        ) from None
+    if stat.S_ISLNK(direct_info.st_mode) or not stat.S_ISREG(direct_info.st_mode):
+        raise PermissionError("video input must be a regular local file, not a symlink")
+    if direct_info.st_size > limit:
+        raise ValueError(
+            f"video exceeds the configured upload limit of {limit} bytes"
         )
     try:
         from googleapiclient.discovery import build
@@ -369,7 +425,8 @@ def upload_video(
     info = target.lstat()
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         raise PermissionError("video input must be a regular local file, not a symlink")
-    upload_bytes = target.read_bytes()
+    with target.open("rb") as source:
+        upload_bytes = _read_stream_with_limit(source, limit)
     if not upload_bytes:
         raise PermissionError("video input is empty")
     upload_sha256 = sha256_bytes(upload_bytes)
@@ -434,6 +491,8 @@ def main() -> int:
     parser.add_argument("--source-id", help="Source ID in the source-rights registry.")
     parser.add_argument("--rights-db", type=Path, default=Path("aro_studio_data/source_rights.sqlite3"),
                         help="SQLite source-rights registry.")
+    parser.add_argument("--max-upload-bytes", type=int, default=DEFAULT_MAX_UPLOAD_BYTES,
+                        help=f"Maximum local video size accepted (default: {DEFAULT_MAX_UPLOAD_BYTES} bytes). Set explicitly for the available memory budget.")
     parser.add_argument("--approve-clip", action="store_true",
                         help="Authenticate the channel owner and record explicit approval; does not upload.")
     args = parser.parse_args()
@@ -449,6 +508,7 @@ def main() -> int:
             owner_approved=args.owner_approved,
             rights_confirmed=args.confirm_rights,
             upload_requested=args.upload,
+            max_upload_bytes=args.max_upload_bytes,
         )
         if args.approve_clip:
             if not args.clip_id or not args.source_id or args.approval_record is None:
@@ -526,6 +586,7 @@ def main() -> int:
             source_id=args.source_id,
             owner_approved=args.owner_approved,
             rights_confirmed=args.confirm_rights,
+            max_upload_bytes=args.max_upload_bytes,
         )
         print(json.dumps({"status": "uploaded", **result}, indent=2))
         return 0

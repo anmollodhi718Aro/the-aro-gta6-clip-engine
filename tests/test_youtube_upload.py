@@ -14,6 +14,7 @@ from backend.app.youtube_owner_approval import (
     AuthenticatedChannelOwner, write_owner_approval_record,
 )
 from backend.app.youtube_upload import (
+    DEFAULT_MAX_UPLOAD_BYTES, _read_stream_with_limit,
     authenticated_channel_id, build_upload_body, load_publish_permission,
     load_rights_report, load_upload_approval, require_authenticated_upload,
     upload_video, validate_upload,
@@ -573,6 +574,61 @@ class YouTubeUploadTests(unittest.TestCase):
         self.assertEqual(result["video_id"], "immutable-video")
         self.assertEqual(captured["uploaded_bytes"], approved_bytes)
         self.assertNotEqual(self.video.read_bytes(), approved_bytes)
+
+    def test_validate_upload_enforces_max_upload_bytes(self):
+        size = self.video.stat().st_size
+        video, _body = validate_upload(
+            self.video, self.report, title="Approved title",
+            made_for_kids=False, max_upload_bytes=size,
+        )
+        self.assertEqual(video, self.video)
+        with self.assertRaisesRegex(ValueError, "exceeds the configured upload limit"):
+            validate_upload(
+                self.video, self.report, title="Approved title",
+                made_for_kids=False, max_upload_bytes=size - 1,
+            )
+        for bad in (0, -1, True, "1024", 1.5):
+            with self.subTest(max_upload_bytes=bad):
+                with self.assertRaisesRegex(ValueError, "positive integer"):
+                    validate_upload(
+                        self.video, self.report, title="Approved title",
+                        made_for_kids=False, max_upload_bytes=bad,
+                    )
+        self.assertEqual(DEFAULT_MAX_UPLOAD_BYTES, 256 * 1024 * 1024)
+
+    def test_read_stream_limit_is_cumulative_across_chunks(self):
+        # Draft PR #108 regression: 4-byte chunk fits a 4-byte ceiling, the
+        # next 1-byte chunk must be rejected before it is retained.
+        class Reader:
+            def __init__(self):
+                self.chunks = [b"1234", b"5"]
+                self.reads = 0
+            def read(self, _size):
+                self.reads += 1
+                return self.chunks.pop(0) if self.chunks else b""
+        reader = Reader()
+        with self.assertRaisesRegex(ValueError, "exceeds the configured upload limit of 4 bytes"):
+            _read_stream_with_limit(reader, 4)
+        self.assertEqual(reader.reads, 2)
+        import io as _io
+        self.assertEqual(_read_stream_with_limit(_io.BytesIO(b"1234"), 4), b"1234")
+
+    def test_upload_video_rejects_oversize_before_oauth_or_api(self):
+        with patch("backend.app.youtube_upload._authorize_google") as authorize:
+            with self.assertRaisesRegex(ValueError, "exceeds the configured upload limit"):
+                upload_video(
+                    self.video,
+                    {"snippet": {"title": "Test"}, "status": {"privacyStatus": "private"}},
+                    client_secrets=self.client_secrets,
+                    token_path=self.root / "token.json",
+                    rights_report_path=self.report,
+                    approval_record_path=self.root / "approval.json",
+                    rights_db_path=self.root / "source_rights.sqlite3",
+                    clip_id="clip-1", source_id="source-1",
+                    owner_approved=True, rights_confirmed=True,
+                    max_upload_bytes=4,
+                )
+        authorize.assert_not_called()
 
     def test_upload_rejects_non_private_before_oauth_or_api(self):
         for privacy in ("unlisted", "public", None):
