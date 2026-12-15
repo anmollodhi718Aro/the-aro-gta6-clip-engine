@@ -87,12 +87,15 @@ def render_clip(
     ffmpeg_binary: str = "ffmpeg",
     ffprobe_binary: str = "ffprobe",
     vertical: bool = False,
+    require_audio: bool = False,
 ) -> Path:
     """Render and validate a bounded MP4 without overwriting prior output.
 
     Vertical mode creates a 1080x1920 canvas with a blurred, cover-scaled
     background and the complete source frame fitted in front.
     """
+    if not isinstance(require_audio, bool):
+        raise TypeError("require_audio must be an explicit boolean")
     if not isinstance(rights_confirmed, bool):
         raise TypeError("rights_confirmed must be an explicit boolean")
     if rights_confirmed is not True:
@@ -171,6 +174,7 @@ def render_clip(
             start_seconds, end_seconds, duration,
             ffmpeg_binary=ffmpeg_binary, ffprobe_binary=ffprobe_binary,
             vertical=vertical,
+            require_audio=require_audio,
         )
     finally:
         snapshot.path.unlink(missing_ok=True)
@@ -179,7 +183,7 @@ def render_clip(
 def _render_from_snapshot(
     source, source_identity, snapshot, destination,
     start_seconds, end_seconds, duration, *,
-    ffmpeg_binary, ffprobe_binary, vertical,
+    ffmpeg_binary, ffprobe_binary, vertical, require_audio=False,
 ) -> Path:
     media_duration = probe_source_duration(snapshot.path, ffprobe_binary)
     _require_unchanged_source(source, source_identity)
@@ -256,6 +260,7 @@ def _render_from_snapshot(
                 temporary_output,
                 expected_duration_seconds=duration,
                 vertical=vertical,
+                require_audio=require_audio,
                 ffprobe_binary=ffprobe_binary,
             )
         except (OSError, RuntimeError, ValueError) as exc:

@@ -93,3 +93,37 @@ class RenderedMediaValidationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RequireAudioTests(unittest.TestCase):
+    """PR #71 port: opt-in audio-stream acceptance gate."""
+
+    def _verify(self, streams, **kwargs):
+        import json as _json
+        from unittest import mock
+        from backend.app import render_validation as rv
+        payload = {"format": {"format_name": "mov,mp4", "duration": "5.0"}, "streams": streams}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "clip.mp4"; path.write_bytes(b"x" * 16)
+            fake = mock.Mock(stdout=_json.dumps(payload))
+            with mock.patch.object(rv.subprocess, "run", return_value=fake):
+                return rv.verify_rendered_media(path, expected_duration_seconds=5.0, **kwargs)
+
+    def test_silent_rejected_when_required(self):
+        with self.assertRaisesRegex(ValueError, "no audio stream"):
+            self._verify([{"codec_type": "video", "width": 640, "height": 360}], require_audio=True)
+
+    def test_silent_allowed_by_default(self):
+        info = self._verify([{"codec_type": "video", "width": 640, "height": 360}])
+        self.assertFalse(info.has_audio)
+
+    def test_audio_accepted_when_required(self):
+        info = self._verify(
+            [{"codec_type": "video", "width": 640, "height": 360}, {"codec_type": "audio"}],
+            require_audio=True,
+        )
+        self.assertTrue(info.has_audio)
+
+    def test_non_bool_require_audio_rejected(self):
+        with self.assertRaises(TypeError):
+            self._verify([{"codec_type": "video", "width": 640, "height": 360}], require_audio="yes")

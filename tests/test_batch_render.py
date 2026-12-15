@@ -267,3 +267,10 @@ class BatchRenderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RequireAudioTypeTests(unittest.TestCase):
+    def test_non_bool_require_audio_rejected(self):
+        from backend.app.batch_render import run_batch
+        with self.assertRaises(TypeError):
+            run_batch("c.csv", "m.mp4", "out", {1}, require_audio="yes")

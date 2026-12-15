@@ -435,3 +435,10 @@ class ClipRenderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RequireAudioTypeTests(unittest.TestCase):
+    def test_non_bool_require_audio_rejected_before_render(self):
+        from backend.app.clipping import render_clip
+        with self.assertRaises(TypeError):
+            render_clip("in.mp4", "out.mp4", 0, 1, rights_confirmed=True, require_audio=1)
