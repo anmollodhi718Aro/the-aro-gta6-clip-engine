@@ -13,10 +13,13 @@ class MediaInfo:
     path: Path
     duration_seconds: float
     format_name: str
+    has_audio: bool = False
 
 
-def probe_media(path: str | Path, *, ffprobe_binary: str = "ffprobe") -> MediaInfo:
+def probe_media(path: str | Path, *, ffprobe_binary: str = "ffprobe", require_audio: bool = False) -> MediaInfo:
     """Return validated duration metadata for an existing local media file."""
+    if not isinstance(require_audio, bool):
+        raise TypeError("require_audio must be an explicit boolean")
     source = Path(path).expanduser().resolve()
     if not source.is_file():
         raise FileNotFoundError(f"local media file does not exist: {source}")
@@ -49,4 +52,10 @@ def probe_media(path: str | Path, *, ffprobe_binary: str = "ffprobe") -> MediaIn
         raise ValueError("local media file does not contain a video stream")
     if not math.isfinite(duration) or duration <= 0:
         raise ValueError("media duration must be finite and positive")
-    return MediaInfo(source, duration, format_name)
+    has_audio = any(
+        isinstance(stream, dict) and stream.get("codec_type") == "audio"
+        for stream in streams
+    )
+    if require_audio and not has_audio:
+        raise ValueError("local media file does not contain an audio stream")
+    return MediaInfo(source, duration, format_name, has_audio)

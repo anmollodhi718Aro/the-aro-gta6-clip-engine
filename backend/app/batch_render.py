@@ -152,7 +152,12 @@ def run_batch(
         raise PermissionError("execution requires explicit local-media rights confirmation")
 
     candidates = _load_candidates(source_csv)
-    if execute and media_duration_seconds is None:
+    if require_audio:
+        # Source preflight runs in dry-run too, before any FFmpeg render.
+        source_info = probe_media(media, ffprobe_binary=ffprobe_binary, require_audio=True)
+        if media_duration_seconds is None:
+            media_duration_seconds = source_info.duration_seconds
+    elif execute and media_duration_seconds is None:
         media_duration_seconds = probe_media(media, ffprobe_binary=ffprobe_binary).duration_seconds
     if execute and (isinstance(media_duration_seconds, bool) or not isinstance(media_duration_seconds, (int, float)) or not math.isfinite(media_duration_seconds) or media_duration_seconds <= 0):
         raise ValueError("actual media duration must be a finite positive number")
@@ -239,7 +244,7 @@ def main() -> int:
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--approve", help="comma-separated 1-based row numbers approved by a human")
     selection.add_argument("--retry-report", type=Path, help="previous batch JSON report; retries only failed rows whose source, media file identity and bounds still match")
-    parser.add_argument("--require-audio", action="store_true", help="reject rendered clips with no audio stream (default allows intentionally silent clips)")
+    parser.add_argument("--require-audio", action="store_true", help="reject a source with no audio stream before rendering, including dry-run (default allows intentionally silent clips)")
     parser.add_argument("--vertical", action="store_true", help="render 1080x1920 (9:16), preserving the full frame over a blurred background")
     parser.add_argument("--execute", action="store_true", help="perform local rendering; default is dry-run")
     parser.add_argument("--confirm-rights", action="store_true", help="confirm authorization for this exact local media file")
