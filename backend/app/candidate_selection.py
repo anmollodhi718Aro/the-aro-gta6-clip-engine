@@ -108,8 +108,18 @@ def load_selected_candidate(csv_path: str | Path, row_number: int) -> dict[str, 
                     raise ValueError(f"candidate row {number} is missing required values")
                 if number == row_number:
                     selected = row
-    except (OSError, csv.Error, UnicodeError, RuntimeError) as exc:  # RuntimeError: expanduser() home failure (PR #427)
-        raise ValueError(f"candidate CSV could not be read: {exc}") from exc
+    except (OSError, csv.Error, UnicodeError, RuntimeError, TypeError) as exc:
+        # RuntimeError: expanduser() home failure (PR #427). TypeError:
+        # path conversion/open boundary failure (PR #419). Format the
+        # detail safely (PR #430): an exception whose __str__ raises must
+        # not mask the controlled ValueError with a secondary failure.
+        try:
+            detail = str(exc)
+        except BaseException:
+            detail = "<unavailable>"
+        raise ValueError(
+            f"candidate CSV could not be read: {type(exc).__name__}: {detail}"
+        ) from exc
     if selected is None:
         raise ValueError(f"candidate row {row_number} does not exist")
     if str(selected.get("renderable", "")).strip().lower() != "true":
