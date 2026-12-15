@@ -73,6 +73,10 @@ def load_selected_candidate(csv_path: str | Path, row_number: int) -> dict[str, 
         raise ValueError("candidate CSV path must be a non-empty string or pathlib.Path")
     try:
         path = Path(csv_path).expanduser()
+        # Ported from PR #420: reject a NUL in the filesystem path explicitly
+        # before open(), instead of leaking a raw OS-boundary ValueError.
+        if "\x00" in str(path):
+            raise ValueError("candidate CSV path must not contain NUL characters")
         # Accept an optional UTF-8 BOM from spreadsheet exports while keeping
         # the generated clip-pack CSV format unchanged.
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
@@ -104,7 +108,7 @@ def load_selected_candidate(csv_path: str | Path, row_number: int) -> dict[str, 
                     raise ValueError(f"candidate row {number} is missing required values")
                 if number == row_number:
                     selected = row
-    except (OSError, csv.Error, UnicodeError) as exc:
+    except (OSError, csv.Error, UnicodeError, RuntimeError) as exc:  # RuntimeError: expanduser() home failure (PR #427)
         raise ValueError(f"candidate CSV could not be read: {exc}") from exc
     if selected is None:
         raise ValueError(f"candidate row {row_number} does not exist")

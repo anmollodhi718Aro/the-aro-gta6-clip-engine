@@ -290,5 +290,19 @@ class LoadSelectedCandidateTests(unittest.TestCase):
         self.assertEqual(candidate["duration_seconds"], 6.0)
 
 
+    def test_nul_in_csv_path_rejected(self) -> None:
+        for bad in ("bad\x00name.csv", Path("bad\x00name.csv")):
+            with self.assertRaisesRegex(ValueError, "must not contain NUL"):
+                load_selected_candidate(bad, 1)  # type: ignore[arg-type]
+
+    def test_expanduser_runtime_error_contained(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(
+            Path, "expanduser", side_effect=RuntimeError("home unknown")
+        ):
+            with self.assertRaisesRegex(ValueError, "could not be read"):
+                load_selected_candidate("~/candidates.csv", 1)
+
 if __name__ == "__main__":
     unittest.main()

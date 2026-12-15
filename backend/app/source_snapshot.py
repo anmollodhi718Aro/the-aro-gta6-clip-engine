@@ -74,6 +74,10 @@ def create_verified_snapshot(source: Path, directory: Path) -> SourceSnapshot:
     is not a regular file, changes while being copied, or the copy does not
     read back with the same size and SHA-256 that were written.
     """
+    # Ported from PR #424: reject a NUL in the source path explicitly before
+    # lstat/open can leak a raw embedded-NUL ValueError.
+    if "\x00" in str(source):
+        raise ValueError("selected source path must not contain NUL characters")
     try:
         before = source.lstat()
     except OSError as exc:
