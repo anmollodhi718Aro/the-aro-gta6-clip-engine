@@ -28,6 +28,10 @@ Batch 56 (draft PR #299): upload success requires the API response itself
 to confirm PRIVATE visibility; profile config must live in a .secrets
 directory, OAuth tokens persist atomically, and rights-report asset
 collections are validated before any publish-grant check.
+Batch 57 (draft PRs #300/#305): a symlinked .secrets directory or token
+directory cannot redirect profile tokens outside the secrets area, the
+profile config is read through the same checked descriptor it was
+validated on, and token paths are canonical (Windows 8.3-alias safe).
 """
 from __future__ import annotations
 
@@ -107,6 +111,10 @@ def load_destination_profile(config_path: str | Path, profile_name: str) -> dict
         raise PermissionError(
             "destination profile configuration is missing or unreadable"
         ) from exc
+    if path.parent.is_symlink():
+        raise PermissionError(
+            "destination profile configuration directory must not be a symlink"
+        )
     try:
         info = path.lstat()
     except OSError as exc:
@@ -131,7 +139,32 @@ def load_destination_profile(config_path: str | Path, profile_name: str) -> dict
             "destination profile configuration must live in a .secrets directory"
         )
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        # Read through the checked descriptor so a path replacement between
+        # lstat and read cannot substitute another file (or block on a FIFO).
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        descriptor = os.open(path, flags)
+        try:
+            opened = os.fstat(descriptor)
+            if not stat.S_ISREG(opened.st_mode):
+                raise PermissionError(
+                    "destination profile configuration must be a regular local file"
+                )
+            if (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino):
+                raise PermissionError(
+                    "destination profile configuration changed while opening"
+                )
+            with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+                descriptor = -1
+                payload = json.load(stream)
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+    except PermissionError:
+        raise
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PermissionError(
             "destination profile configuration is missing or unreadable"
@@ -175,6 +208,15 @@ def load_destination_profile(config_path: str | Path, profile_name: str) -> dict
     token_dir = resolved_parent / "tokens"
     if token_dir.is_symlink():
         raise PermissionError("OAuth token directory must not be a symbolic link")
+    if token_dir.exists():
+        try:
+            resolved_token_dir = token_dir.resolve(strict=True)
+        except OSError as exc:
+            raise PermissionError("OAuth token directory is missing or unreadable") from exc
+        if resolved_token_dir != token_dir:
+            raise PermissionError(
+                "OAuth token directory must remain inside the .secrets directory"
+            )
     return {
         "profile": profile_name,
         "google_subject": selected["google_subject"].strip(),

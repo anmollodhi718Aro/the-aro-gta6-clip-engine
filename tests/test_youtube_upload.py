@@ -745,7 +745,11 @@ class YouTubeDestinationProfileTests(unittest.TestCase):
         self.assertEqual(second["channel_id"], "UCabcdef1234567890")
         self.assertNotEqual(first["google_subject"], second["google_subject"])
         self.assertNotEqual(first["token_path"], second["token_path"])
-        self.assertEqual(first["token_path"], self.secrets / "tokens" / "aroanmol7.json")
+        # Canonical parent: Windows may hand back an 8.3-alias temp path
+        # (RUNNER~1) while production returns the resolved path (draft #300).
+        canonical = self.config.resolve(strict=True).parent
+        self.assertEqual(first["token_path"], canonical / "tokens" / "aroanmol7.json")
+        self.assertEqual(second["token_path"], canonical / "tokens" / "the_arro07.json")
 
     def test_profile_name_cannot_escape_token_directory(self):
         with self.assertRaisesRegex(ValueError, "letters, numbers"):
@@ -845,6 +849,47 @@ class YouTubeDestinationProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(PermissionError, "regular local file"):
             load_destination_profile(link, "aroanmol7")
 
+    def test_secrets_directory_symlink_cannot_escape(self):
+        external_secrets = self.root / "external" / ".secrets"
+        external_secrets.mkdir(parents=True)
+        (external_secrets / "destination_profiles.json").write_text(
+            self.config.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        self.config.unlink()
+        self.secrets.rmdir()
+        try:
+            self.secrets.symlink_to(external_secrets, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("directory symlinks unavailable")
+        with self.assertRaisesRegex(PermissionError, "must not be a symlink"):
+            load_destination_profile(self.config, "aroanmol7")
+
+    def test_token_directory_symlink_cannot_escape(self):
+        external_tokens = self.root / "external" / "tokens"
+        external_tokens.mkdir(parents=True)
+        try:
+            (self.secrets / "tokens").symlink_to(
+                external_tokens, target_is_directory=True
+            )
+        except (OSError, NotImplementedError):
+            self.skipTest("directory symlinks unavailable")
+        with self.assertRaisesRegex(PermissionError, "token directory must not"):
+            load_destination_profile(self.config, "aroanmol7")
+
+    def test_profile_config_replacement_between_stat_and_open_is_rejected(self):
+        replacement = self.root / "replacement_profiles.json"
+        replacement.write_text(self.config.read_text(encoding="utf-8"), encoding="utf-8")
+        real_open = __import__("os").open
+
+        def replace_then_open(path, flags, *args, **kwargs):
+            if Path(path) == self.config:
+                __import__("os").replace(replacement, self.config)
+            return real_open(path, flags, *args, **kwargs)
+
+        with patch("backend.app.youtube_upload.os.open", side_effect=replace_then_open):
+            with self.assertRaisesRegex(PermissionError, "changed while opening"):
+                load_destination_profile(self.config, "aroanmol7")
+
     def test_partial_expected_identity_fails_before_oauth(self):
         video = self.root / "clip.mp4"
         video.write_bytes(b"synthetic")
@@ -912,7 +957,10 @@ class YouTubeDestinationProfileTests(unittest.TestCase):
         kwargs = upload.call_args.kwargs
         self.assertEqual(kwargs["expected_google_subject"], "google-subject-one")
         self.assertEqual(kwargs["expected_channel_id"], "UC1234567890abcdef")
-        self.assertEqual(kwargs["token_path"], self.secrets / "tokens" / "aroanmol7.json")
+        self.assertEqual(
+            kwargs["token_path"],
+            self.config.resolve(strict=True).parent / "tokens" / "aroanmol7.json",
+        )
         self.assertEqual(kwargs["clip_id"], "profile-clip-1")
         self.assertEqual(kwargs["source_id"], "profile-source-1")
         self.assertEqual(kwargs["approval_record_path"], approval)

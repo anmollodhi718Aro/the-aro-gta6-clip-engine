@@ -230,10 +230,31 @@ def require_current_owner_approval(
         info = record_path.lstat()
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
             raise PermissionError("owner approval record must be a regular local file")
-        record = json.loads(record_path.read_text(encoding="utf-8"))
+        # Open without following a raced symlink and without blocking on a
+        # raced FIFO/device, then prove the opened file is the checked one.
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        descriptor = os.open(record_path, flags)
+        try:
+            opened = os.fstat(descriptor)
+            if not stat.S_ISREG(opened.st_mode):
+                raise PermissionError(
+                    "owner approval record must be a regular local file"
+                )
+            if (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino):
+                raise PermissionError("owner approval record changed while opening")
+            with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+                descriptor = -1
+                record = json.load(stream)
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
     except PermissionError:
         raise
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PermissionError("durable owner approval record is missing or unreadable") from exc
     schema_version = record.get("schema_version") if isinstance(record, dict) else None
     if not isinstance(record, dict) or isinstance(schema_version, bool) or schema_version != 1:

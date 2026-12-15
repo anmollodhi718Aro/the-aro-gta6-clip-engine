@@ -1,5 +1,6 @@
 """Mocked security tests for OAuth-bound, durable YouTube owner approvals."""
 import json
+import os
 import sys
 import tempfile
 import types
@@ -356,6 +357,55 @@ class OwnerApprovalTests(unittest.TestCase):
         record_link.symlink_to(self.record)
         with self.assertRaisesRegex(PermissionError, "regular local file"):
             self.gate(approval_path=record_link)
+
+    def test_approval_path_replacement_between_stat_and_open_is_rejected(self):
+        replacement = self.root / "replacement-approval.json"
+        replacement.write_text(self.record.read_text(encoding="utf-8"), encoding="utf-8")
+        real_open = os.open
+
+        def replace_then_open(path, flags, *args, **kwargs):
+            if Path(path) == self.record:
+                os.replace(replacement, self.record)
+            return real_open(path, flags, *args, **kwargs)
+
+        with patch(
+            "backend.app.youtube_owner_approval.os.open",
+            side_effect=replace_then_open,
+        ):
+            with self.assertRaisesRegex(PermissionError, "changed while opening"):
+                self.gate()
+
+    def test_directory_approval_path_is_rejected(self):
+        directory_path = self.root / "approval-directory"
+        directory_path.mkdir()
+        with self.assertRaisesRegex(PermissionError, "regular local file"):
+            self.gate(approval_path=directory_path)
+
+    def test_fifo_approval_path_is_rejected_without_blocking(self):
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("FIFO creation is unavailable on this platform")
+        fifo_path = self.root / "approval.fifo"
+        os.mkfifo(fifo_path)
+        with self.assertRaisesRegex(PermissionError, "regular local file"):
+            self.gate(approval_path=fifo_path)
+
+    def test_fifo_replacement_between_stat_and_open_is_rejected(self):
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("FIFO creation is unavailable on this platform")
+        real_open = os.open
+
+        def replace_with_fifo_then_open(path, flags, *args, **kwargs):
+            if Path(path) == self.record:
+                self.record.unlink()
+                os.mkfifo(self.record)
+            return real_open(path, flags, *args, **kwargs)
+
+        with patch(
+            "backend.app.youtube_owner_approval.os.open",
+            side_effect=replace_with_fifo_then_open,
+        ):
+            with self.assertRaisesRegex(PermissionError, "regular local file"):
+                self.gate()
 
     def test_boolean_schema_version_is_rejected(self):
         data = json.loads(self.record.read_text(encoding="utf-8"))
