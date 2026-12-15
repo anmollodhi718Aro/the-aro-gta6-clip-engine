@@ -17,7 +17,8 @@ from backend.app.youtube_upload import (
     DEFAULT_MAX_UPLOAD_BYTES, _read_stream_with_limit,
     authenticated_channel_id, build_upload_body, load_publish_permission,
     load_destination_profile, load_rights_report, load_upload_approval,
-    require_authenticated_upload, resolve_destination_identity, upload_video,
+    _persist_oauth_token, require_authenticated_upload,
+    require_report_publish_permissions, resolve_destination_identity, upload_video,
     validate_destination_approval_path, validate_upload,
 )
 
@@ -257,7 +258,9 @@ class YouTubeUploadTests(unittest.TestCase):
         youtube.channels.return_value.list.return_value.execute.return_value = {
             "items": [{"id": "youtube-channel-456"}]
         }
-        youtube.videos.return_value.insert.return_value.execute.return_value = {"id": "video-123"}
+        youtube.videos.return_value.insert.return_value.execute.return_value = {
+            "id": "video-123", "status": {"privacyStatus": "private"}
+        }
         with patch.dict(sys.modules, self._mock_google_modules(youtube)):
             with patch.dict(os.environ, {"ARO_YOUTUBE_OWNER_GOOGLE_SUBJECT": "google-subject-123", "ARO_YOUTUBE_CHANNEL_ID": "youtube-channel-456"}):
                 with patch("backend.app.youtube_upload._authorize_google", return_value=object()), patch("backend.app.youtube_owner_approval.verify_authenticated_channel_owner", return_value=self.owner) as verify_owner:
@@ -271,6 +274,66 @@ class YouTubeUploadTests(unittest.TestCase):
         self.assertEqual(result["video_id"], "video-123")
         self.assertEqual(verify_owner.call_count, 2)
         youtube.videos.return_value.insert.assert_called_once()
+
+    def test_upload_response_must_confirm_private_visibility(self):
+        # Draft PR #299: an id alone is not success; missing/unexpected
+        # visibility in the insert response fails closed as UNVERIFIED.
+        for response in (
+            {"id": "video-123"},
+            {"id": "video-123", "status": {"privacyStatus": "unlisted"}},
+            {"id": "video-123", "status": "private"},
+            {"status": {"privacyStatus": "private"}},
+        ):
+            with self.subTest(response=response):
+                db_path = self.root / "source_rights.sqlite3"
+                if not db_path.exists():
+                    self._write_upload_rights(db_path)
+                youtube = Mock()
+                youtube.channels.return_value.list.return_value.execute.return_value = {
+                    "items": [{"id": "youtube-channel-456"}]
+                }
+                youtube.videos.return_value.insert.return_value.execute.return_value = response
+                with patch.dict(sys.modules, self._mock_google_modules(youtube)):
+                    with patch.dict(os.environ, {"ARO_YOUTUBE_OWNER_GOOGLE_SUBJECT": "google-subject-123", "ARO_YOUTUBE_CHANNEL_ID": "youtube-channel-456"}):
+                        with patch("backend.app.youtube_upload._authorize_google", return_value=object()), patch("backend.app.youtube_owner_approval.verify_authenticated_channel_owner", return_value=self.owner):
+                            with self.assertRaises(RuntimeError):
+                                upload_video(
+                                    self.video, {"snippet": {"title": "Test"}, "status": {"privacyStatus": "private"}},
+                                    client_secrets=self.client_secrets, token_path=self.root / "token.json",
+                                    rights_report_path=self.report, approval_record_path=self.root / "approval.json",
+                                    rights_db_path=db_path, clip_id="clip-1", source_id="source-1",
+                                    owner_approved=True, rights_confirmed=True,
+                                )
+
+    def test_report_assets_validated_before_grant_checks(self):
+        registry = Mock()
+        for report in (
+            {"source_id": "source-1", "assets": "not-a-list"},
+            {"source_id": "source-1", "assets": ["not-an-object"]},
+            {"source_id": "source-1", "assets": [
+                {"status": "scope_match_metadata_only", "source_id": 123}]},
+            {"source_id": "source-1", "assets": [
+                {"status": "scope_match_metadata_only", "source_id": "  "}]},
+        ):
+            with self.subTest(report=report):
+                with self.assertRaises(PermissionError):
+                    require_report_publish_permissions(report, registry, "source-1")
+        registry.authorize.assert_not_called()
+
+    def test_oauth_token_persistence_is_atomic_and_rejects_symlinks(self):
+        token = self.root / "tokens" / "profile.json"
+        _persist_oauth_token(token, '{"token": "synthetic"}')
+        self.assertEqual(token.read_text(encoding="utf-8"), '{"token": "synthetic"}')
+        self.assertEqual(list(token.parent.glob(".*.tmp*")), [])
+        self.assertEqual([p.name for p in token.parent.iterdir()], ["profile.json"])
+        link = self.root / "linked-token.json"
+        try:
+            link.symlink_to(token)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        with self.assertRaisesRegex(PermissionError, "symbolic link"):
+            _persist_oauth_token(link, '{"token": "other"}')
+        self.assertEqual(token.read_text(encoding="utf-8"), '{"token": "synthetic"}')
 
     def test_revoked_permission_blocks_before_any_upload_api_request(self):
         db_path = self.root / "source_rights.sqlite3"
@@ -562,7 +625,7 @@ class YouTubeUploadTests(unittest.TestCase):
         def execute_upload(num_retries):
             captured["media"].stream.seek(0)
             captured["uploaded_bytes"] = captured["media"].stream.read()
-            return {"id": "immutable-video"}
+            return {"id": "immutable-video", "status": {"privacyStatus": "private"}}
         youtube.videos.return_value.insert.return_value.execute.side_effect = execute_upload
         with patch.dict(sys.modules, self._mock_google_modules(youtube)):
             with patch.dict(os.environ, {"ARO_YOUTUBE_OWNER_GOOGLE_SUBJECT": "google-subject-123", "ARO_YOUTUBE_CHANNEL_ID": "youtube-channel-456"}):
@@ -656,7 +719,9 @@ class YouTubeDestinationProfileTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
-        self.config = self.root / "destination_profiles.json"
+        self.secrets = self.root / ".secrets"
+        self.secrets.mkdir()
+        self.config = self.secrets / "destination_profiles.json"
         self.config.write_text(json.dumps({
             "profiles": {
                 "aroanmol7": {
@@ -680,7 +745,7 @@ class YouTubeDestinationProfileTests(unittest.TestCase):
         self.assertEqual(second["channel_id"], "UCabcdef1234567890")
         self.assertNotEqual(first["google_subject"], second["google_subject"])
         self.assertNotEqual(first["token_path"], second["token_path"])
-        self.assertEqual(first["token_path"], self.root / "tokens" / "aroanmol7.json")
+        self.assertEqual(first["token_path"], self.secrets / "tokens" / "aroanmol7.json")
 
     def test_profile_name_cannot_escape_token_directory(self):
         with self.assertRaisesRegex(ValueError, "letters, numbers"):
@@ -708,6 +773,12 @@ class YouTubeDestinationProfileTests(unittest.TestCase):
         with patch.object(sys, "argv", args), patch.dict(os.environ, {}, clear=True):
             from backend.app.youtube_upload import main
             self.assertEqual(main(), 0)
+
+    def test_profile_config_outside_secrets_fails_closed(self):
+        outside = self.root / "destination_profiles.json"
+        outside.write_text(self.config.read_text(encoding="utf-8"), encoding="utf-8")
+        with self.assertRaisesRegex(PermissionError, r"\.secrets directory"):
+            load_destination_profile(outside, "aroanmol7")
 
     def test_unknown_profile_fails_closed(self):
         with self.assertRaisesRegex(PermissionError, "unknown destination profile"):
@@ -841,7 +912,7 @@ class YouTubeDestinationProfileTests(unittest.TestCase):
         kwargs = upload.call_args.kwargs
         self.assertEqual(kwargs["expected_google_subject"], "google-subject-one")
         self.assertEqual(kwargs["expected_channel_id"], "UC1234567890abcdef")
-        self.assertEqual(kwargs["token_path"], self.root / "tokens" / "aroanmol7.json")
+        self.assertEqual(kwargs["token_path"], self.secrets / "tokens" / "aroanmol7.json")
         self.assertEqual(kwargs["clip_id"], "profile-clip-1")
         self.assertEqual(kwargs["source_id"], "profile-source-1")
         self.assertEqual(kwargs["approval_record_path"], approval)

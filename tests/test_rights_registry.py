@@ -63,6 +63,24 @@ class SourceRightsRegistryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.registry.register(invalid)
 
+    def test_registration_is_append_only_and_never_clears_revocation(self):
+        # Draft PR #299: re-registering must not overwrite a grant or
+        # resurrect a revoked one; a renewed grant needs a new source_id.
+        self.registry.register(self.record)
+        with self.assertRaisesRegex(PermissionError, "append-only"):
+            self.registry.register(dict(self.record, grantor="someone-else"))
+        self.assertTrue(self.registry.revoke("creator-video-1", actor="owner", at=self.now))
+        with self.assertRaisesRegex(PermissionError, "append-only"):
+            self.registry.register(self.record)
+        with self.assertRaisesRegex(PermissionError, "revoked"):
+            self.registry.authorize(
+                "creator-video-1", "publish", "youtube",
+                at=self.now + timedelta(minutes=1),
+            )
+        events = self.registry.audit_events("creator-video-1")
+        self.assertEqual([e["action"] for e in events], ["registered", "revoked"])
+        self.assertIn("permission-email-2026-11-19", str(events[0]))
+
     def test_rejects_naive_timestamps(self):
         invalid = dict(self.record, valid_from="2026-11-19T08:00:00")
         with self.assertRaises(ValueError):
