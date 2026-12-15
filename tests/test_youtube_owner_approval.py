@@ -235,8 +235,20 @@ class OwnerApprovalTests(unittest.TestCase):
             self.gate(owner=AuthenticatedChannelOwner("different-google-subject", OWNER.channel_id))
 
     def test_privacy_mismatch_is_rejected(self):
-        with self.assertRaisesRegex(PermissionError, "does not match"):
+        with self.assertRaisesRegex(PermissionError, "only permits PRIVATE"):
             self.gate(privacy="public")
+
+    def test_only_private_approval_can_be_recorded(self):
+        for privacy in ("unlisted", "public"):
+            with self.subTest(privacy=privacy):
+                with self.assertRaisesRegex(PermissionError, "only permits PRIVATE"):
+                    write_owner_approval_record(
+                        self.root / f"{privacy}.json",
+                        clip_id="clip-1", source_id="source-1",
+                        video_path=self.video, owner=OWNER,
+                        privacy=privacy, confirmed=True, at=NOW,
+                    )
+                self.assertFalse((self.root / f"{privacy}.json").exists())
 
     def test_clip_and_source_mismatch_are_rejected(self):
         with self.assertRaisesRegex(PermissionError, "does not match"):

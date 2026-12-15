@@ -3,13 +3,15 @@
 Two separate invocations: --approve-clip authenticates the channel owner
 (verified Google OIDC subject + channels.list(mine=True) channel, both matched
 against ARO_YOUTUBE_OWNER_GOOGLE_SUBJECT / ARO_YOUTUBE_CHANNEL_ID env config),
-requires a visibility-specific typed confirmation, and records a durable
+requires a typed PRIVATE confirmation, and records a durable
 per-clip approval bound to the exact video bytes; it never uploads. --upload
 re-verifies identity, approval and live SQLite publish grants twice, the
 second time immediately before videos.insert. Boolean CLI acknowledgements
 (--owner-approved/--confirm-rights) are never identity authentication.
 Google OAuth dependencies are optional and imported only when needed.
-Ported from draft PR #83 (ARO-CHAT-0038) onto main hardening (batch 50).
+Ported from draft PR #83 (ARO-CHAT-0038) onto main hardening (batch 50);
+private-only staging gate from draft PR #280 (batch 51) — unlisted/public
+visibility is a separate owner action, never an upload mode here.
 """
 from __future__ import annotations
 
@@ -80,8 +82,11 @@ def build_upload_body(
         raise ValueError("title must contain 1 to 100 characters")
     if len(description) > 5000:
         raise ValueError("description must be 5000 characters or fewer")
-    if privacy not in {"private", "unlisted", "public"}:
-        raise ValueError("privacy must be private, unlisted, or public")
+    if privacy != "private":
+        raise ValueError(
+            "this uploader only permits PRIVATE staging; "
+            "public visibility is a separate owner action"
+        )
     clean_tags = [str(tag).strip() for tag in tags if str(tag).strip()]
     if any(len(tag) > 100 for tag in clean_tags):
         raise ValueError("each tag must be 100 characters or fewer")
@@ -282,9 +287,12 @@ def require_report_publish_permissions(
 
 
 def _approval_confirmation_phrase(clip_id: str, privacy: str) -> str:
-    if privacy == "public":
-        return f"PUBLISH PUBLIC {clip_id}"
-    return f"APPROVE {privacy.upper()} {clip_id}"
+    if privacy != "private":
+        raise PermissionError(
+            "this uploader only permits PRIVATE staging; "
+            "public visibility is a separate owner action"
+        )
+    return f"APPROVE PRIVATE {clip_id}"
 
 
 
@@ -302,6 +310,14 @@ def upload_video(
     owner_approved: bool,
     rights_confirmed: bool,
 ) -> dict[str, str]:
+    # Private-only gate first: reject before imports, OAuth or any API call.
+    status = body.get("status") if isinstance(body, dict) else None
+    privacy = status.get("privacyStatus") if isinstance(status, dict) else None
+    if privacy != "private":
+        raise PermissionError(
+            "this uploader only permits PRIVATE staging; "
+            "public visibility is a separate owner action"
+        )
     try:
         from googleapiclient.discovery import build
         from googleapiclient.http import MediaFileUpload
@@ -317,9 +333,6 @@ def upload_video(
     from .rights_registry import SourceRightsRegistry
     if owner_approved is not True or rights_confirmed is not True:
         raise PermissionError("actual upload requires --owner-approved and --confirm-rights")
-    privacy = body.get("status", {}).get("privacyStatus")
-    if privacy not in {"private", "unlisted", "public"}:
-        raise PermissionError("upload privacy must be explicit")
     expected_subject = os.environ.get("ARO_YOUTUBE_OWNER_GOOGLE_SUBJECT", "").strip()
     expected_channel = os.environ.get("ARO_YOUTUBE_CHANNEL_ID", "").strip()
     if not expected_subject or not expected_channel:
@@ -385,7 +398,8 @@ def main() -> int:
     parser.add_argument("--title", required=True)
     parser.add_argument("--description", default="")
     parser.add_argument("--tags", default="", help="Comma-separated tags")
-    parser.add_argument("--privacy", choices=("private", "unlisted", "public"), default="private")
+    parser.add_argument("--privacy", choices=("private",), default="private",
+                        help="PRIVATE staging only; public visibility is a separate owner action.")
     made_for_kids = parser.add_mutually_exclusive_group(required=True)
     made_for_kids.add_argument("--made-for-kids", dest="made_for_kids", action="store_true")
     made_for_kids.add_argument("--not-made-for-kids", dest="made_for_kids", action="store_false")

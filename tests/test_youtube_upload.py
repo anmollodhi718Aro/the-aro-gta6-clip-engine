@@ -76,10 +76,10 @@ class YouTubeUploadTests(unittest.TestCase):
         video, body = validate_upload(
             self.video, self.report, title="Approved title",
             made_for_kids=True, owner_approved=True, rights_confirmed=True,
-            upload_requested=True, privacy="unlisted",
+            upload_requested=True, privacy="private",
         )
         self.assertEqual(video, self.video)
-        self.assertEqual(body["status"]["privacyStatus"], "unlisted")
+        self.assertEqual(body["status"]["privacyStatus"], "private")
         self.assertTrue(body["status"]["selfDeclaredMadeForKids"])
 
     def test_blocked_or_missing_rights_report_fails_closed(self):
@@ -118,8 +118,10 @@ class YouTubeUploadTests(unittest.TestCase):
             build_upload_body(title=" ", description="", tags=[], privacy="private", made_for_kids=False)
         with self.assertRaisesRegex(ValueError, "100 characters"):
             build_upload_body(title="x" * 101, description="", tags=[], privacy="private", made_for_kids=False)
-        with self.assertRaisesRegex(ValueError, "privacy"):
-            build_upload_body(title="Short", description="", tags=[], privacy="everyone", made_for_kids=False)
+        for privacy in ("everyone", "unlisted", "public"):
+            with self.subTest(privacy=privacy):
+                with self.assertRaisesRegex(ValueError, "only permits PRIVATE"):
+                    build_upload_body(title="Short", description="", tags=[], privacy=privacy, made_for_kids=False)
 
     def test_rejects_overlong_tags(self):
         with self.assertRaisesRegex(ValueError, "100 characters"):
@@ -430,7 +432,7 @@ class YouTubeUploadTests(unittest.TestCase):
         with patch.dict(sys.modules, self._mock_google_modules(youtube)):
             with patch.dict(os.environ, {"ARO_YOUTUBE_OWNER_GOOGLE_SUBJECT": "google-subject-123", "ARO_YOUTUBE_CHANNEL_ID": "youtube-channel-456"}):
                 with patch("backend.app.youtube_upload._authorize_google", return_value=object()), patch("backend.app.youtube_owner_approval.verify_authenticated_channel_owner", return_value=self.owner):
-                    with self.assertRaisesRegex(PermissionError, "does not match"):
+                    with self.assertRaisesRegex(PermissionError, "only permits PRIVATE"):
                         upload_video(
                             self.video, {"snippet": {"title": "Test"}, "status": {"privacyStatus": "public"}},
                             client_secrets=self.client_secrets, token_path=self.root / "token.json",
@@ -508,6 +510,25 @@ class YouTubeUploadTests(unittest.TestCase):
         with patch.object(sys, "argv", args):
             from backend.app.youtube_upload import main
             self.assertEqual(main(), 2)
+
+
+    def test_upload_rejects_non_private_before_oauth_or_api(self):
+        for privacy in ("unlisted", "public", None):
+            with self.subTest(privacy=privacy):
+                with patch("backend.app.youtube_upload._authorize_google") as authorize:
+                    with self.assertRaisesRegex(PermissionError, "only permits PRIVATE"):
+                        upload_video(
+                            self.video,
+                            {"snippet": {"title": "Test"}, "status": {"privacyStatus": privacy}},
+                            client_secrets=self.client_secrets,
+                            token_path=self.root / "token.json",
+                            rights_report_path=self.report,
+                            approval_record_path=self.root / "approval.json",
+                            rights_db_path=self.root / "source_rights.sqlite3",
+                            clip_id="clip-1", source_id="source-1",
+                            owner_approved=True, rights_confirmed=True,
+                        )
+                authorize.assert_not_called()
 
 
 if __name__ == "__main__":
