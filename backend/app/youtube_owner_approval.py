@@ -21,7 +21,10 @@ from typing import Any
 
 from .rights_registry import SourceRightsRegistry
 
-PRIVACY_LEVELS = frozenset({"private", "unlisted", "public"})
+# Owner rule (draft PR #280): this uploader stages PRIVATE only. Making a
+# video unlisted/public is a separate owner action after inspecting the
+# private upload, never a mode of this approval/upload path.
+PRIVACY_LEVELS = frozenset({"private"})
 
 
 @dataclass(frozen=True)
@@ -139,7 +142,10 @@ def write_owner_approval_record(
     if confirmed is not True:
         raise PermissionError("explicit channel-owner confirmation is required")
     if privacy not in PRIVACY_LEVELS:
-        raise ValueError("approval privacy must be private, unlisted or public")
+        raise PermissionError(
+            "this uploader only permits PRIVATE staging; "
+            "public visibility is a separate owner action"
+        )
     if not isinstance(owner, AuthenticatedChannelOwner) or not all(
         isinstance(value, str) and value.strip()
         for value in (clip_id, source_id, owner.google_subject, owner.channel_id)
@@ -199,7 +205,10 @@ def require_current_owner_approval(
 ) -> None:
     """Fail closed on stale, mismatched, revoked or non-publishable evidence."""
     if privacy not in PRIVACY_LEVELS:
-        raise PermissionError("approval privacy must be private, unlisted or public")
+        raise PermissionError(
+            "this uploader only permits PRIVATE staging; "
+            "public visibility is a separate owner action"
+        )
     if not isinstance(owner, AuthenticatedChannelOwner) or not all(
         isinstance(value, str) and value.strip()
         for value in (clip_id, source_id, owner.google_subject, owner.channel_id)
