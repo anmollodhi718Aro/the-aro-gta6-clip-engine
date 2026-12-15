@@ -141,7 +141,7 @@ class LoadSelectedCandidateTests(unittest.TestCase):
         )
         for text in cases:
             with self.assertRaisesRegex(
-                ValueError, "candidate CSV could not be read: NUL character found"
+                ValueError, "candidate CSV could not be read: Error: NUL character found"
             ):
                 load_selected_candidate(self.write_csv(text), 1)
 
@@ -303,6 +303,48 @@ class LoadSelectedCandidateTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "could not be read"):
                 load_selected_candidate("~/candidates.csv", 1)
+
+    def test_path_open_type_and_runtime_errors_are_controlled(self) -> None:
+        # Ported from PR #419: path conversion/open boundary errors must
+        # surface as a controlled ValueError, not leak TypeError/RuntimeError.
+        from unittest import mock
+
+        path = self.write_csv(
+            "source_id,start_seconds,end_seconds,duration_seconds,renderable\n"
+            "authorized-demo,2,8,6,True\n"
+        )
+        for error in (
+            RuntimeError("candidate path conversion failed"),
+            TypeError("candidate path conversion returned an invalid value"),
+        ):
+            with self.subTest(error_type=type(error).__name__):
+                with mock.patch.object(Path, "open", side_effect=error):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        f"candidate CSV could not be read: {type(error).__name__}:",
+                    ):
+                        load_selected_candidate(path, 1)
+
+    def test_error_with_broken_string_conversion_is_controlled(self) -> None:
+        # Ported from PR #430: formatting the original error must not raise
+        # a secondary failure when its __str__ is broken.
+        from unittest import mock
+
+        class BrokenMessageRuntimeError(RuntimeError):
+            def __str__(self):
+                raise RuntimeError("secondary exception formatting failure")
+
+        path = self.write_csv(
+            "source_id,start_seconds,end_seconds,duration_seconds,renderable\n"
+            "authorized-demo,2,8,6,True\n"
+        )
+        with mock.patch.object(Path, "open", side_effect=BrokenMessageRuntimeError()):
+            with self.assertRaisesRegex(
+                ValueError,
+                "candidate CSV could not be read: BrokenMessageRuntimeError: <unavailable>",
+            ):
+                load_selected_candidate(path, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
