@@ -16,8 +16,9 @@ from backend.app.youtube_owner_approval import (
 from backend.app.youtube_upload import (
     DEFAULT_MAX_UPLOAD_BYTES, _read_stream_with_limit,
     authenticated_channel_id, build_upload_body, load_publish_permission,
-    load_rights_report, load_upload_approval, require_authenticated_upload,
-    upload_video, validate_upload,
+    load_destination_profile, load_rights_report, load_upload_approval,
+    require_authenticated_upload, resolve_destination_identity, upload_video,
+    validate_destination_approval_path, validate_upload,
 )
 
 
@@ -474,7 +475,7 @@ class YouTubeUploadTests(unittest.TestCase):
             "--source-id", "source-1", "--approval-record", str(approval_path),
             "--rights-db", str(db_path),
         ]
-        with patch.object(sys, "argv", args):
+        with patch.object(sys, "argv", args), patch.dict(os.environ, {"ARO_YOUTUBE_OWNER_GOOGLE_SUBJECT": "google-subject-123", "ARO_YOUTUBE_CHANNEL_ID": "youtube-channel-456"}):
             with patch("backend.app.youtube_upload.upload_video", return_value={"video_id": "mock-id", "url": "https://youtube.invalid/mock-id"}) as upload:
                 from backend.app.youtube_upload import main
                 self.assertEqual(main(), 0)
@@ -482,6 +483,8 @@ class YouTubeUploadTests(unittest.TestCase):
         self.assertEqual(upload.call_args.kwargs["source_id"], "source-1")
         self.assertTrue(upload.call_args.kwargs["owner_approved"])
         self.assertTrue(upload.call_args.kwargs["rights_confirmed"])
+        self.assertEqual(upload.call_args.kwargs["expected_google_subject"], "google-subject-123")
+        self.assertEqual(upload.call_args.kwargs["expected_channel_id"], "youtube-channel-456")
 
 
     def test_upload_fails_closed_without_owner_env_config(self):
@@ -492,7 +495,7 @@ class YouTubeUploadTests(unittest.TestCase):
                if k not in ("ARO_YOUTUBE_OWNER_GOOGLE_SUBJECT", "ARO_YOUTUBE_CHANNEL_ID")}
         with patch.dict(sys.modules, self._mock_google_modules(youtube)):
             with patch.dict(os.environ, env, clear=True):
-                with self.assertRaisesRegex(PermissionError, "must be configured"):
+                with self.assertRaisesRegex(PermissionError, "destination profile or owner/channel"):
                     upload_video(
                         self.video, {"snippet": {"title": "Test"}, "status": {"privacyStatus": "private"}},
                         client_secrets=self.client_secrets, token_path=self.root / "token.json",
@@ -647,6 +650,149 @@ class YouTubeUploadTests(unittest.TestCase):
                             owner_approved=True, rights_confirmed=True,
                         )
                 authorize.assert_not_called()
+
+
+class YouTubeDestinationProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.config = self.root / "destination_profiles.json"
+        self.config.write_text(json.dumps({
+            "profiles": {
+                "aroanmol7": {
+                    "google_subject": "google-subject-one",
+                    "channel_id": "UC1234567890abcdef",
+                },
+                "the_arro07": {
+                    "google_subject": "google-subject-two",
+                    "channel_id": "UCabcdef1234567890",
+                },
+            }
+        }), encoding="utf-8")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_profiles_resolve_to_distinct_channel_and_token_paths(self):
+        first = load_destination_profile(self.config, "aroanmol7")
+        second = load_destination_profile(self.config, "the_arro07")
+        self.assertEqual(first["channel_id"], "UC1234567890abcdef")
+        self.assertEqual(second["channel_id"], "UCabcdef1234567890")
+        self.assertNotEqual(first["google_subject"], second["google_subject"])
+        self.assertNotEqual(first["token_path"], second["token_path"])
+        self.assertEqual(first["token_path"], self.root / "tokens" / "aroanmol7.json")
+
+    def test_profile_name_cannot_escape_token_directory(self):
+        with self.assertRaisesRegex(ValueError, "letters, numbers"):
+            load_destination_profile(self.config, "../outside")
+
+    def test_metadata_dry_run_does_not_require_oauth_profile(self):
+        args = [
+            "youtube_upload.py", str(self.root / "sample.mp4"),
+            "--rights-report", str(self.root / "dryrun-report.json"),
+            "--title", "THE ARO dry run", "--not-made-for-kids",
+        ]
+        (self.root / "sample.mp4").write_bytes(b"synthetic")
+        (self.root / "dryrun-report.json").write_text(json.dumps({
+            "status": "ready_for_human_review", "platform": "youtube",
+            "assets": [{"status": "declared_original_requires_human_confirmation"}],
+            "errors": [],
+            "review": {
+                "approved_for_upload": False,
+                "permission_evidence_human_verification_required": True,
+                "all_embedded_music_and_third_party_rights_review_required": True,
+                "original_asset_declarations_human_confirmation_required": True,
+                "human_edit_and_platform_policy_review_required": True,
+            },
+        }), encoding="utf-8")
+        with patch.object(sys, "argv", args), patch.dict(os.environ, {}, clear=True):
+            from backend.app.youtube_upload import main
+            self.assertEqual(main(), 0)
+
+    def test_unknown_profile_fails_closed(self):
+        with self.assertRaisesRegex(PermissionError, "unknown destination profile"):
+            load_destination_profile(self.config, "not-a-channel")
+
+    def test_duplicate_channel_mapping_fails_closed(self):
+        payload = json.loads(self.config.read_text(encoding="utf-8"))
+        payload["profiles"]["the_arro07"]["channel_id"] = payload["profiles"]["aroanmol7"]["channel_id"]
+        self.config.write_text(json.dumps(payload), encoding="utf-8")
+        with self.assertRaisesRegex(PermissionError, "unique YouTube channel ID"):
+            load_destination_profile(self.config, "aroanmol7")
+
+    def test_case_colliding_profile_names_fail_closed(self):
+        payload = json.loads(self.config.read_text(encoding="utf-8"))
+        payload["profiles"]["AROANMOL7"] = {
+            "google_subject": "google-subject-three",
+            "channel_id": "UCfedcba0987654321",
+        }
+        self.config.write_text(json.dumps(payload), encoding="utf-8")
+        with self.assertRaisesRegex(PermissionError, "unique without regard to case"):
+            load_destination_profile(self.config, "aroanmol7")
+
+    def test_profile_requires_config_and_name_together(self):
+        with self.assertRaisesRegex(PermissionError, "must be supplied together"):
+            resolve_destination_identity(
+                config_path=self.config, profile_name=None, token_override=None
+            )
+
+    def test_profile_token_path_cannot_be_overridden(self):
+        with self.assertRaisesRegex(PermissionError, "cannot override"):
+            resolve_destination_identity(
+                config_path=self.config, profile_name="aroanmol7",
+                token_override=self.root / "shared-token.json",
+            )
+
+    def test_profile_resolution_keeps_channels_isolated(self):
+        first = resolve_destination_identity(
+            config_path=self.config, profile_name="aroanmol7", token_override=None
+        )
+        second = resolve_destination_identity(
+            config_path=self.config, profile_name="the_arro07", token_override=None
+        )
+        self.assertEqual(first[1], "UC1234567890abcdef")
+        self.assertEqual(second[1], "UCabcdef1234567890")
+        self.assertNotEqual(first[2], second[2])
+
+    def test_profile_approval_records_must_use_profile_named_directory(self):
+        valid_path = self.root / "local_approvals" / "aroanmol7" / "clip-001.json"
+        validate_destination_approval_path(valid_path, "aroanmol7")
+        with self.assertRaisesRegex(PermissionError, "directory named for destination profile"):
+            validate_destination_approval_path(
+                self.root / "local_approvals" / "shared" / "clip-001.json", "aroanmol7"
+            )
+
+    def test_profile_approval_record_path_is_required(self):
+        with self.assertRaisesRegex(PermissionError, "profile-specific --approval-record"):
+            validate_destination_approval_path(None, "aroanmol7")
+    def test_symlinked_profile_config_fails_closed(self):
+        link = self.root / "linked_profiles.json"
+        try:
+            link.symlink_to(self.config)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        with self.assertRaisesRegex(PermissionError, "regular local file"):
+            load_destination_profile(link, "aroanmol7")
+
+    def test_partial_expected_identity_fails_before_oauth(self):
+        video = self.root / "clip.mp4"
+        video.write_bytes(b"synthetic")
+        with patch("backend.app.youtube_upload._authorize_google") as authorize:
+            with self.assertRaisesRegex(PermissionError, "must be supplied together"):
+                upload_video(
+                    video,
+                    {"snippet": {"title": "Test"},
+                     "status": {"privacyStatus": "private"}},
+                    client_secrets=self.root / "client.json",
+                    token_path=self.root / "tokens" / "aroanmol7.json",
+                    rights_report_path=self.root / "report.json",
+                    approval_record_path=self.root / "aroanmol7" / "a.json",
+                    rights_db_path=self.root / "rights.sqlite3",
+                    clip_id="clip-1", source_id="source-1",
+                    owner_approved=True, rights_confirmed=True,
+                    expected_google_subject="google-subject-one",
+                )
+        authorize.assert_not_called()
 
 
 if __name__ == "__main__":
