@@ -23,12 +23,17 @@ def verify_rendered_media(
     *,
     expected_duration_seconds: float,
     vertical: bool = False,
+    require_audio: bool = False,
     ffprobe_binary: str = "ffprobe",
 ) -> RenderedMediaInfo:
     """Verify an MP4 container has a readable video stream and expected layout/duration."""
     output = Path(path).expanduser().resolve()
     if not output.is_file() or output.stat().st_size <= 0:
         raise ValueError("rendered output is missing or empty")
+    # Ported from PR #71: audio presence was recorded but never enforced.
+    # require_audio is opt-in so intentionally silent clips stay valid.
+    if not isinstance(require_audio, bool):
+        raise TypeError("require_audio must be an explicit boolean")
     if (
         isinstance(expected_duration_seconds, bool)
         or not isinstance(expected_duration_seconds, (int, float))
@@ -95,6 +100,8 @@ def verify_rendered_media(
         )
     if width <= 0 or height <= 0:
         raise ValueError("rendered output has invalid video dimensions")
+    if require_audio and not has_audio:
+        raise ValueError("rendered output has no audio stream (require_audio)")
     if vertical and (width, height) != (1080, 1920):
         raise ValueError(f"vertical output must be 1080x1920, got {width}x{height}")
 
