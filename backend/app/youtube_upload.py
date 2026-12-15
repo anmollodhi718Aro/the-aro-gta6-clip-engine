@@ -1,8 +1,11 @@
 """Explicitly approved YouTube Data API upload for local authorized videos.
 
 No upload occurs unless --upload, --owner-approved, --confirm-rights, and an
-explicit made-for-kids declaration are supplied. Google OAuth dependencies
-are optional and are imported only when an upload is requested.
+explicit made-for-kids declaration are supplied, a durable per-clip approval
+record names the authenticated channel (channels.list(mine=True)) as reviewer,
+and an active publish permission covers the clip source. Boolean CLI
+acknowledgements are never treated as identity authentication. Google OAuth
+dependencies are optional and are imported only when an upload is requested.
 """
 from __future__ import annotations
 
@@ -14,10 +17,14 @@ import stat
 import sys
 from pathlib import Path
 from typing import Any
+from .approval import ApprovalStatus, UploadApproval, require_upload_approval
 from .console_encoding import configure_console_encoding
+from .models import PermissionRecord, parse_datetime
 
 
 UPLOAD_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
+CHANNEL_READ_SCOPE = "https://www.googleapis.com/auth/youtube.readonly"
+OAUTH_SCOPES = [UPLOAD_SCOPE, CHANNEL_READ_SCOPE]
 DEFAULT_CATEGORY_ID = "20"  # Gaming
 
 
@@ -133,6 +140,72 @@ def validate_upload(
     return video, body
 
 
+def _load_json_record(path: str | Path, label: str) -> dict[str, Any]:
+    record_path = Path(path).expanduser()
+    info = record_path.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{label} must be a regular local file")
+    payload = json.loads(record_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    return payload
+
+
+def load_upload_approval(path: str | Path) -> UploadApproval:
+    """Load one durable per-clip approval decision from a local JSON record."""
+    payload = _load_json_record(path, "approval record")
+    try:
+        status = ApprovalStatus(payload["status"])
+        reviewed_at = payload.get("reviewed_at")
+        return UploadApproval(
+            clip_id=payload["clip_id"],
+            source_id=payload["source_id"],
+            status=status,
+            reviewed_by=payload.get("reviewed_by"),
+            reviewed_at=parse_datetime(reviewed_at) if reviewed_at is not None else None,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"invalid approval record: {exc}") from exc
+
+
+def load_publish_permission(path: str | Path) -> PermissionRecord:
+    """Load one publish permission record from a local JSON file."""
+    payload = _load_json_record(path, "publish permission record")
+    try:
+        return PermissionRecord.from_dict(payload)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"invalid publish permission record: {exc}") from exc
+
+
+def authenticated_channel_id(youtube: Any) -> str:
+    """Return the single channel ID bound to the OAuth session, fail closed."""
+    try:
+        response = youtube.channels().list(part="id", mine=True).execute()
+    except Exception as exc:
+        raise PermissionError("could not verify the OAuth account's YouTube channel") from exc
+    items = response.get("items") if isinstance(response, dict) else None
+    if not isinstance(items, list) or len(items) != 1:
+        raise PermissionError("OAuth account must resolve to exactly one YouTube channel")
+    channel_id = items[0].get("id") if isinstance(items[0], dict) else None
+    if not isinstance(channel_id, str) or not channel_id.strip():
+        raise PermissionError("authenticated YouTube channel ID is missing")
+    return channel_id.strip()
+
+
+def require_authenticated_upload(
+    youtube: Any,
+    *,
+    approval_path: str | Path,
+    permission_path: str | Path,
+) -> str:
+    """Gate an upload on approval by the authenticated channel + publish grant."""
+    channel_id = authenticated_channel_id(youtube)
+    approval = load_upload_approval(approval_path)
+    permission = load_publish_permission(permission_path)
+    require_upload_approval(approval, permission, owner_identity=channel_id)
+    return channel_id
+
+
 def _authorize_google(client_secrets: Path, token_path: Path):
     try:
         from google.auth.transport.requests import Request
@@ -146,19 +219,21 @@ def _authorize_google(client_secrets: Path, token_path: Path):
     credentials = None
     if token_path.is_file():
         try:
-            credentials = Credentials.from_authorized_user_file(str(token_path), [UPLOAD_SCOPE])
+            credentials = Credentials.from_authorized_user_file(str(token_path), OAUTH_SCOPES)
         except (OSError, ValueError):
             credentials = None
 
     if credentials and credentials.expired and credentials.refresh_token:
         credentials.refresh(Request())
 
+    if credentials and hasattr(credentials, "has_scopes") and not credentials.has_scopes(OAUTH_SCOPES):
+        credentials = None
     if not credentials or not credentials.valid:
         if not client_secrets.is_file():
             raise FileNotFoundError(
                 f"OAuth client file not found: {client_secrets}. Create a Desktop OAuth client in Google Cloud and store it locally."
             )
-        flow = InstalledAppFlow.from_client_secrets_file(str(client_secrets), [UPLOAD_SCOPE])
+        flow = InstalledAppFlow.from_client_secrets_file(str(client_secrets), OAUTH_SCOPES)
         credentials = flow.run_local_server(
             host="127.0.0.1", port=0, open_browser=True,
             authorization_prompt_message="Authorize THE ARO Studio in your browser: {url}",
@@ -178,6 +253,8 @@ def upload_video(
     *,
     client_secrets: Path,
     token_path: Path,
+    approval_path: Path,
+    permission_path: Path,
 ) -> dict[str, str]:
     try:
         from googleapiclient.discovery import build
@@ -189,6 +266,9 @@ def upload_video(
 
     credentials = _authorize_google(client_secrets, token_path)
     youtube = build("youtube", "v3", credentials=credentials, cache_discovery=False)
+    require_authenticated_upload(
+        youtube, approval_path=approval_path, permission_path=permission_path
+    )
     mime_type, _ = mimetypes.guess_type(video_path.name)
     media = MediaFileUpload(
         str(video_path),
@@ -227,6 +307,8 @@ def main() -> int:
     parser.add_argument("--upload", action="store_true", help="Perform an API upload; default is dry-run only.")
     parser.add_argument("--owner-approved", action="store_true", help="Confirm that the final edit was reviewed and approved by the channel owner.")
     parser.add_argument("--confirm-rights", action="store_true", help="Confirm that the exact local video and all included assets are cleared for this upload.")
+    parser.add_argument("--approval-record", type=Path, help="Durable per-clip approval JSON; reviewer must be the authenticated channel ID. Required with --upload.")
+    parser.add_argument("--publish-permission", type=Path, help="Publish permission JSON for the clip source. Required with --upload.")
     args = parser.parse_args()
 
     try:
@@ -248,10 +330,16 @@ def main() -> int:
                 "next_step": "Review metadata and rights, then rerun with --upload --owner-approved --confirm-rights if authorized.",
             }, ensure_ascii=False, indent=2))
             return 0
+        if args.approval_record is None or args.publish_permission is None:
+            raise PermissionError(
+                "actual upload requires --approval-record and --publish-permission"
+            )
         result = upload_video(
             video, body,
             client_secrets=args.client_secrets.expanduser(),
             token_path=args.token.expanduser(),
+            approval_path=args.approval_record.expanduser(),
+            permission_path=args.publish_permission.expanduser(),
         )
         print(json.dumps({"status": "uploaded", **result}, indent=2))
         return 0

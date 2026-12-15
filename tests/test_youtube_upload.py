@@ -4,7 +4,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from backend.app.youtube_upload import build_upload_body, load_rights_report, validate_upload
+from backend.app.youtube_upload import (
+    authenticated_channel_id, build_upload_body, load_publish_permission,
+    load_rights_report, load_upload_approval, require_authenticated_upload,
+    validate_upload,
+)
 
 
 class YouTubeUploadTests(unittest.TestCase):
@@ -120,6 +124,74 @@ class YouTubeUploadTests(unittest.TestCase):
             self.skipTest("symlink creation is unavailable on this runner")
         with self.assertRaisesRegex(ValueError, "symbolic links"):
             validate_upload(alias, self.report, title="Short", made_for_kids=False)
+
+
+
+    def _write_gate_records(self, reviewer="UC-aro", scopes=("publish",)):
+        approval = self.root / "approval.json"
+        approval.write_text(json.dumps({
+            "clip_id": "clip-1", "source_id": "src-1", "status": "approved",
+            "reviewed_by": reviewer, "reviewed_at": "2026-12-15T00:00:00+00:00",
+        }), encoding="utf-8")
+        permission = self.root / "permission.json"
+        permission.write_text(json.dumps({
+            "source_id": "src-1", "granted_by": "owner",
+            "scopes": list(scopes), "granted_at": "2026-12-01T00:00:00+00:00",
+        }), encoding="utf-8")
+        return approval, permission
+
+    def _fake_youtube(self, items):
+        class _List:
+            def execute(self_inner):
+                return {"items": items}
+        class _Channels:
+            def list(self_inner, part, mine):
+                assert part == "id" and mine is True
+                return _List()
+        class _YouTube:
+            def channels(self_inner):
+                return _Channels()
+        return _YouTube()
+
+    def test_authenticated_gate_accepts_matching_channel_reviewer(self):
+        approval, permission = self._write_gate_records()
+        channel = require_authenticated_upload(
+            self._fake_youtube([{"id": "UC-aro"}]),
+            approval_path=approval, permission_path=permission,
+        )
+        self.assertEqual(channel, "UC-aro")
+
+    def test_authenticated_gate_rejects_other_reviewer(self):
+        approval, permission = self._write_gate_records(reviewer="someone-else")
+        with self.assertRaises(PermissionError):
+            require_authenticated_upload(
+                self._fake_youtube([{"id": "UC-aro"}]),
+                approval_path=approval, permission_path=permission,
+            )
+
+    def test_authenticated_gate_rejects_missing_publish_scope(self):
+        approval, permission = self._write_gate_records(scopes=("process",))
+        with self.assertRaises(PermissionError):
+            require_authenticated_upload(
+                self._fake_youtube([{"id": "UC-aro"}]),
+                approval_path=approval, permission_path=permission,
+            )
+
+    def test_authenticated_channel_id_fails_closed(self):
+        for items in ([], [{"id": "UC-a"}, {"id": "UC-b"}], [{"id": ""}], [{}]):
+            with self.assertRaises(PermissionError):
+                authenticated_channel_id(self._fake_youtube(items))
+
+    def test_gate_record_loaders_reject_bad_records(self):
+        bad = self.root / "bad.json"
+        bad.write_text(json.dumps(["not", "an", "object"]), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            load_upload_approval(bad)
+        with self.assertRaises(ValueError):
+            load_publish_permission(bad)
+        approval, permission = self._write_gate_records()
+        self.assertEqual(load_upload_approval(approval).reviewed_by, "UC-aro")
+        self.assertEqual(load_publish_permission(permission).source_id, "src-1")
 
 
 if __name__ == "__main__":
