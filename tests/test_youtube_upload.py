@@ -239,7 +239,7 @@ class YouTubeUploadTests(unittest.TestCase):
         discovery = types.ModuleType("googleapiclient.discovery")
         http = types.ModuleType("googleapiclient.http")
         discovery.build = Mock(return_value=youtube)
-        http.MediaFileUpload = Mock(return_value=object())
+        http.MediaIoBaseUpload = Mock(side_effect=lambda stream, **kwargs: types.SimpleNamespace(stream=stream))
         package.discovery = discovery
         package.http = http
         return {
@@ -511,6 +511,68 @@ class YouTubeUploadTests(unittest.TestCase):
             from backend.app.youtube_upload import main
             self.assertEqual(main(), 2)
 
+
+    def test_upload_gates_reject_before_google_import(self):
+        # Optional googleapiclient absent/broken must not mask the gates.
+        broken = {"googleapiclient": None, "googleapiclient.discovery": None,
+                  "googleapiclient.http": None}
+        cases = [
+            ({"privacyStatus": "unlisted"}, True, True, "only permits PRIVATE"),
+            ({"privacyStatus": "private"}, False, True, "owner-approved"),
+            ({"privacyStatus": "private"}, True, False, "owner-approved"),
+        ]
+        for status, owner_ok, rights_ok, message in cases:
+            with self.subTest(status=status, owner_ok=owner_ok, rights_ok=rights_ok):
+                with patch.dict(sys.modules, broken):
+                    with patch("backend.app.youtube_upload._authorize_google") as authorize:
+                        with self.assertRaisesRegex(PermissionError, message):
+                            upload_video(
+                                self.video,
+                                {"snippet": {"title": "Test"}, "status": status},
+                                client_secrets=self.client_secrets,
+                                token_path=self.root / "token.json",
+                                rights_report_path=self.report,
+                                approval_record_path=self.root / "approval.json",
+                                rights_db_path=self.root / "source_rights.sqlite3",
+                                clip_id="clip-1", source_id="source-1",
+                                owner_approved=owner_ok, rights_confirmed=rights_ok,
+                            )
+                authorize.assert_not_called()
+
+    def test_source_mutation_after_final_checks_cannot_change_uploaded_bytes(self):
+        db_path = self.root / "source_rights.sqlite3"
+        self._write_upload_rights(db_path)
+        approved_bytes = self.video.read_bytes()
+        captured = {}
+        youtube = Mock()
+        youtube.channels.return_value.list.return_value.execute.return_value = {
+            "items": [{"id": "youtube-channel-456"}]
+        }
+        def mutate_then_insert(**kwargs):
+            # insert() runs after the final approval/hash and rights checks;
+            # a same-user mutation of the source path must not reach YouTube.
+            self.video.write_bytes(b"tampered after final approval checks")
+            captured["media"] = kwargs["media_body"]
+            return youtube.videos.return_value.insert.return_value
+        youtube.videos.return_value.insert.side_effect = mutate_then_insert
+        def execute_upload(num_retries):
+            captured["media"].stream.seek(0)
+            captured["uploaded_bytes"] = captured["media"].stream.read()
+            return {"id": "immutable-video"}
+        youtube.videos.return_value.insert.return_value.execute.side_effect = execute_upload
+        with patch.dict(sys.modules, self._mock_google_modules(youtube)):
+            with patch.dict(os.environ, {"ARO_YOUTUBE_OWNER_GOOGLE_SUBJECT": "google-subject-123", "ARO_YOUTUBE_CHANNEL_ID": "youtube-channel-456"}):
+                with patch("backend.app.youtube_upload._authorize_google", return_value=object()), patch("backend.app.youtube_owner_approval.verify_authenticated_channel_owner", return_value=self.owner):
+                    result = upload_video(
+                        self.video, {"snippet": {"title": "Test"}, "status": {"privacyStatus": "private"}},
+                        client_secrets=self.client_secrets, token_path=self.root / "token.json",
+                        rights_report_path=self.report, approval_record_path=self.root / "approval.json",
+                        rights_db_path=db_path, clip_id="clip-1", source_id="source-1",
+                        owner_approved=True, rights_confirmed=True,
+                    )
+        self.assertEqual(result["video_id"], "immutable-video")
+        self.assertEqual(captured["uploaded_bytes"], approved_bytes)
+        self.assertNotEqual(self.video.read_bytes(), approved_bytes)
 
     def test_upload_rejects_non_private_before_oauth_or_api(self):
         for privacy in ("unlisted", "public", None):
