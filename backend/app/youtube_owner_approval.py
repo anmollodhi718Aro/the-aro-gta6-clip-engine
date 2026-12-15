@@ -5,7 +5,9 @@ clip/source IDs, requested privacy level and exact local video bytes. This
 module never uploads. Ported from draft PR #83 (ARO-CHAT-0038) with the
 recursive ``_verify_google_id_token`` helper repaired into the single real
 Google token-verification boundary, plus symlink and boolean-schema guards
-matching the hardening already on main.
+matching the hardening already on main. Batch 52 (draft PR #92): approval
+can be checked against the SHA-256 of the exact immutable bytes that will
+be uploaded, not only against a mutable filesystem path.
 """
 from __future__ import annotations
 
@@ -44,6 +46,13 @@ def sha256_file(path: str | Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def sha256_bytes(content: bytes) -> str:
+    """Hash an immutable in-memory upload payload; bytearray is rejected."""
+    if not isinstance(content, bytes):
+        raise TypeError("content must be immutable bytes")
+    return hashlib.sha256(content).hexdigest()
 
 
 def _verify_google_id_token(credentials: Any, oauth_client_id: str) -> dict[str, Any]:
@@ -131,7 +140,8 @@ def write_owner_approval_record(
     *,
     clip_id: str,
     source_id: str,
-    video_path: str | Path,
+    video_path: str | Path | None = None,
+    video_sha256: str | None = None,
     owner: AuthenticatedChannelOwner,
     privacy: str,
     confirmed: bool,
@@ -197,7 +207,8 @@ def require_current_owner_approval(
     *,
     clip_id: str,
     source_id: str,
-    video_path: str | Path,
+    video_path: str | Path | None = None,
+    video_sha256: str | None = None,
     owner: AuthenticatedChannelOwner,
     privacy: str,
     rights_registry: SourceRightsRegistry,
@@ -227,12 +238,24 @@ def require_current_owner_approval(
     schema_version = record.get("schema_version") if isinstance(record, dict) else None
     if not isinstance(record, dict) or isinstance(schema_version, bool) or schema_version != 1:
         raise PermissionError("owner approval record has an unsupported schema")
+    if (video_path is None) == (video_sha256 is None):
+        raise PermissionError("provide exactly one exact-video path or SHA-256")
+    if video_sha256 is None:
+        video_sha256 = sha256_file(video_path)
+    elif (
+        not isinstance(video_sha256, str)
+        or len(video_sha256) != 64
+        or any(character not in "0123456789abcdef" for character in video_sha256.lower())
+    ):
+        raise PermissionError("exact video SHA-256 is invalid")
+    else:
+        video_sha256 = video_sha256.lower()
     expected = {
         "decision": "approved",
         "clip_id": clip_id,
         "source_id": source_id,
         "privacy": privacy,
-        "source_sha256": sha256_file(video_path),
+        "source_sha256": video_sha256,
         "reviewer_google_subject": owner.google_subject,
         "reviewer_channel_id": owner.channel_id,
         "destination_channel_id": owner.channel_id,

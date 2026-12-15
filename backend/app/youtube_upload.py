@@ -11,11 +11,16 @@ second time immediately before videos.insert. Boolean CLI acknowledgements
 Google OAuth dependencies are optional and imported only when needed.
 Ported from draft PR #83 (ARO-CHAT-0038) onto main hardening (batch 50);
 private-only staging gate from draft PR #280 (batch 51) — unlisted/public
-visibility is a separate owner action, never an upload mode here.
+visibility is a separate owner action, never an upload mode here. Batch 52
+(draft PRs #285/#289/#88/#89/#90/#92): operator/PRIVATE gates run before
+optional Google imports, and the exact bytes read once into memory are the
+bytes hashed against the approval and handed to the upload stream, so a
+later mutation of the source path cannot swap what YouTube receives.
 """
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import mimetypes
 import os
@@ -310,7 +315,11 @@ def upload_video(
     owner_approved: bool,
     rights_confirmed: bool,
 ) -> dict[str, str]:
-    # Private-only gate first: reject before imports, OAuth or any API call.
+    # Operator + private-only gates first: reject before optional Google
+    # imports, OAuth or any API call, so they fail closed even when the
+    # optional YouTube client package is not installed.
+    if owner_approved is not True or rights_confirmed is not True:
+        raise PermissionError("actual upload requires --owner-approved and --confirm-rights")
     status = body.get("status") if isinstance(body, dict) else None
     privacy = status.get("privacyStatus") if isinstance(status, dict) else None
     if privacy != "private":
@@ -320,7 +329,7 @@ def upload_video(
         )
     try:
         from googleapiclient.discovery import build
-        from googleapiclient.http import MediaFileUpload
+        from googleapiclient.http import MediaIoBaseUpload
     except ImportError as exc:
         raise RuntimeError(
             'Google upload dependencies are missing. Install with: pip install -e ".[youtube-upload]"'
@@ -329,10 +338,9 @@ def upload_video(
     from .youtube_owner_approval import (
         verify_authenticated_channel_owner,
         require_current_owner_approval,
+        sha256_bytes,
     )
     from .rights_registry import SourceRightsRegistry
-    if owner_approved is not True or rights_confirmed is not True:
-        raise PermissionError("actual upload requires --owner-approved and --confirm-rights")
     expected_subject = os.environ.get("ARO_YOUTUBE_OWNER_GOOGLE_SUBJECT", "").strip()
     expected_channel = os.environ.get("ARO_YOUTUBE_CHANNEL_ID", "").strip()
     if not expected_subject or not expected_channel:
@@ -346,12 +354,6 @@ def upload_video(
     )
     rights_registry = SourceRightsRegistry(rights_db_path.expanduser())
     mime_type, _ = mimetypes.guess_type(video_path.name)
-    media = MediaFileUpload(
-        str(video_path),
-        mimetype=mime_type or "application/octet-stream",
-        chunksize=8 * 1024 * 1024,
-        resumable=True,
-    )
     current_report = load_rights_report(rights_report_path)
     if not isinstance(clip_id, str) or not clip_id.strip():
         raise PermissionError("requested clip_id is required")
@@ -359,10 +361,22 @@ def upload_video(
         raise PermissionError("requested source_id is required")
     if current_report.get("clip_id") != clip_id or current_report.get("source_id") != source_id:
         raise PermissionError("requested clip/source IDs do not match the rights report")
+    # Read the exact upload payload once. Symlinks/non-regular files are
+    # rejected; the immutable bytes hashed against the approval below are
+    # the same bytes handed to the upload stream, so mutating the source
+    # path after this point cannot change what YouTube receives.
+    target = Path(video_path).expanduser()
+    info = target.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise PermissionError("video input must be a regular local file, not a symlink")
+    upload_bytes = target.read_bytes()
+    if not upload_bytes:
+        raise PermissionError("video input is empty")
+    upload_sha256 = sha256_bytes(upload_bytes)
     require_report_publish_permissions(current_report, rights_registry, source_id)
     require_current_owner_approval(
         approval_record_path, clip_id=clip_id, source_id=source_id,
-        video_path=video_path, owner=owner, privacy=privacy,
+        video_sha256=upload_sha256, owner=owner, privacy=privacy,
         rights_registry=rights_registry,
     )
     # Repeat all identity, approval and current-rights checks immediately
@@ -373,10 +387,16 @@ def upload_video(
     )
     require_current_owner_approval(
         approval_record_path, clip_id=clip_id, source_id=source_id,
-        video_path=video_path, owner=owner, privacy=privacy,
+        video_sha256=upload_sha256, owner=owner, privacy=privacy,
         rights_registry=rights_registry,
     )
     require_report_publish_permissions(current_report, rights_registry, source_id)
+    media = MediaIoBaseUpload(
+        io.BytesIO(upload_bytes),
+        mimetype=mime_type or "application/octet-stream",
+        chunksize=8 * 1024 * 1024,
+        resumable=True,
+    )
     response = youtube.videos().insert(
         part="snippet,status", body=body, media_body=media,
     ).execute(num_retries=3)

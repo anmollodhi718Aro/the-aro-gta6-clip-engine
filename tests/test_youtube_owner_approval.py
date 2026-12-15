@@ -13,6 +13,7 @@ from backend.app.rights_registry import SourceRightsRegistry
 from backend.app.youtube_owner_approval import (
     AuthenticatedChannelOwner,
     require_current_owner_approval,
+    sha256_bytes,
     sha256_file,
     verify_authenticated_channel_owner,
     write_owner_approval_record,
@@ -62,6 +63,30 @@ class OwnerApprovalTests(unittest.TestCase):
         }
         args.update(overrides)
         require_current_owner_approval(**args)
+
+    def test_approval_accepts_exact_bytes_sha256(self):
+        digest = sha256_bytes(self.video.read_bytes())
+        self.assertEqual(digest, sha256_file(self.video))
+        self.gate(video_path=None, video_sha256=digest)
+        self.gate(video_path=None, video_sha256=digest.upper())
+
+    def test_approval_rejects_wrong_or_malformed_bytes_sha256(self):
+        for bad in (sha256_bytes(b"other bytes"), "zz" * 32, "abc", 123, True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(PermissionError):
+                    self.gate(video_path=None, video_sha256=bad)
+
+    def test_approval_requires_exactly_one_video_identity(self):
+        with self.assertRaisesRegex(PermissionError, "exactly one"):
+            self.gate(video_sha256=sha256_file(self.video))
+        with self.assertRaisesRegex(PermissionError, "exactly one"):
+            self.gate(video_path=None)
+
+    def test_sha256_bytes_rejects_mutable_or_text_payloads(self):
+        for bad in (bytearray(b"x"), "x", None):
+            with self.subTest(bad=type(bad).__name__):
+                with self.assertRaises(TypeError):
+                    sha256_bytes(bad)
 
     def _mock_google_modules(self, claims):
         google = types.ModuleType("google")
