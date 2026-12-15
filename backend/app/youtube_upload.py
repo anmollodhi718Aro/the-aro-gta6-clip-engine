@@ -24,6 +24,10 @@ name to one Google subject + exact channel ID, with a profile-only token
 path and profile-named approval directory, so two channels never share
 OAuth tokens or per-clip approval records. The legacy single-channel
 environment configuration remains available when no profile is selected.
+Batch 56 (draft PR #299): upload success requires the API response itself
+to confirm PRIVATE visibility; profile config must live in a .secrets
+directory, OAuth tokens persist atomically, and rights-report asset
+collections are validated before any publish-grant check.
 """
 from __future__ import annotations
 
@@ -35,6 +39,7 @@ import os
 import re
 import stat
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 from .approval import ApprovalStatus, UploadApproval, require_upload_approval
@@ -112,6 +117,19 @@ def load_destination_profile(config_path: str | Path, profile_name: str) -> dict
         raise PermissionError(
             "destination profile configuration must be a regular local file"
         )
+    # Tokens are derived from the config directory, so the config must live
+    # in a .secrets directory; otherwise OAuth tokens could be written
+    # outside the ignored secrets area.
+    try:
+        resolved_parent = path.resolve(strict=True).parent
+    except OSError as exc:
+        raise PermissionError(
+            "destination profile configuration is missing or unreadable"
+        ) from exc
+    if resolved_parent.name != ".secrets":
+        raise PermissionError(
+            "destination profile configuration must live in a .secrets directory"
+        )
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -154,11 +172,14 @@ def load_destination_profile(config_path: str | Path, profile_name: str) -> dict
     selected = profiles.get(profile_name)
     if not isinstance(selected, dict):
         raise PermissionError(f"unknown destination profile: {profile_name}")
+    token_dir = resolved_parent / "tokens"
+    if token_dir.is_symlink():
+        raise PermissionError("OAuth token directory must not be a symbolic link")
     return {
         "profile": profile_name,
         "google_subject": selected["google_subject"].strip(),
         "channel_id": selected["channel_id"],
-        "token_path": path.parent / "tokens" / f"{profile_name}.json",
+        "token_path": token_dir / f"{profile_name}.json",
     }
 
 
@@ -404,6 +425,35 @@ def require_authenticated_upload(
     return channel_id
 
 
+def _persist_oauth_token(token_path: Path, token_json: str) -> None:
+    """Atomically persist an OAuth token with owner-only permissions."""
+    target = Path(token_path).expanduser()
+    if target.is_symlink():
+        raise PermissionError("OAuth token path must not be a symbolic link")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    parent = target.parent.resolve(strict=True)
+    if target.parent.is_symlink():
+        raise PermissionError("OAuth token directory must not be a symbolic link")
+    target = parent / target.name
+    if target.is_symlink():
+        raise PermissionError("OAuth token path must not be a symbolic link")
+    fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.chmod(temp_name, 0o600)
+            stream.write(token_json)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, target)
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
 def _authorize_google(client_secrets: Path, token_path: Path):
     try:
         from google.auth.transport.requests import Request
@@ -414,6 +464,9 @@ def _authorize_google(client_secrets: Path, token_path: Path):
             'Google upload dependencies are missing. Install with: pip install -e ".[youtube-upload]"'
         ) from exc
 
+    token_path = Path(token_path).expanduser()
+    if token_path.is_symlink():
+        raise PermissionError("OAuth token path must not be a symbolic link")
     credentials = None
     if token_path.is_file():
         try:
@@ -436,12 +489,7 @@ def _authorize_google(client_secrets: Path, token_path: Path):
             host="127.0.0.1", port=0, open_browser=True,
             authorization_prompt_message="Authorize THE ARO Studio in your browser: {url}",
         )
-        token_path.parent.mkdir(parents=True, exist_ok=True)
-        token_path.write_text(credentials.to_json(), encoding="utf-8")
-        try:
-            os.chmod(token_path, 0o600)
-        except OSError:
-            pass
+        _persist_oauth_token(token_path, credentials.to_json())
     return credentials
 
 
@@ -462,15 +510,24 @@ def require_report_publish_permissions(
     report: dict[str, Any], rights_registry: Any, source_id: str
 ) -> None:
     """Recheck the clip source and all source-bound assets against current publish grants."""
+    if not isinstance(report, dict) or not isinstance(source_id, str) or not source_id.strip():
+        raise PermissionError("a valid rights report and source_id are required")
     if report.get("source_id") != source_id:
         raise PermissionError("requested source_id does not match the rights report")
+    assets = report.get("assets", [])
+    if not isinstance(assets, list):
+        raise PermissionError("rights report assets must be a list")
     source_ids = {source_id}
-    for asset in report.get("assets", []):
+    for asset in assets:
+        if not isinstance(asset, dict):
+            raise PermissionError("rights report asset entries must be objects")
         if asset.get("status") == "scope_match_metadata_only":
-            asset_source_id = str(asset.get("source_id", "")).strip()
-            if not asset_source_id:
-                raise PermissionError("source-bound rights report asset is missing source_id")
-            source_ids.add(asset_source_id)
+            asset_source_id = asset.get("source_id")
+            if not isinstance(asset_source_id, str) or not asset_source_id.strip():
+                raise PermissionError(
+                    "source-bound rights report asset is missing a valid source_id"
+                )
+            source_ids.add(asset_source_id.strip())
     for current_source_id in sorted(source_ids):
         rights_registry.authorize(current_source_id, "publish", "youtube")
 
@@ -628,9 +685,22 @@ def upload_video(
     response = youtube.videos().insert(
         part="snippet,status", body=body, media_body=media,
     ).execute(num_retries=3)
-    video_id = str(response.get("id", "")).strip()
+    if not isinstance(response, dict):
+        raise RuntimeError("YouTube API response was not a JSON object")
+    raw_id = response.get("id")
+    video_id = raw_id.strip() if isinstance(raw_id, str) else ""
     if not video_id:
         raise RuntimeError("YouTube API response did not include a video ID")
+    # The request asks YouTube to stage privately. Do not report success
+    # unless the API response itself confirms that exact visibility; a
+    # missing or unexpected status is UNVERIFIED and fails closed.
+    returned_status = response.get("status")
+    if not isinstance(returned_status, dict) or returned_status.get("privacyStatus") != "private":
+        raise RuntimeError(
+            "YouTube did not confirm PRIVATE visibility in the upload "
+            f"response for video {video_id}; treat the upload as UNVERIFIED "
+            "and check the channel before any further action"
+        )
     return {"video_id": video_id, "url": f"https://www.youtube.com/watch?v={video_id}"}
 
 
