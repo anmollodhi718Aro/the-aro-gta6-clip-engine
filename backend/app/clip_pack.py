@@ -34,7 +34,12 @@ FIELDS = [
 def load_clock_sync(path: str | Path, *, max_residual_seconds: float | None = None,
                     max_drift_ppm: float | None = None) -> ClockSync:
     """Load operator-measured anchors and fit a bounded, source-specific clock."""
-    source = Path(path).expanduser()
+    try:
+        source = Path(path).expanduser()
+    except RuntimeError as exc:  # ported from PR #438
+        raise OSError(
+            f"cannot resolve clock-anchor file path {path!s}: {exc}"
+        ) from exc
     payload = json.loads(source.read_text(encoding="utf-8"))
     if not isinstance(payload, dict) or not isinstance(payload.get("anchors"), list):
         raise ValueError("clock anchor JSON must contain an anchors array")
@@ -82,6 +87,8 @@ def map_candidates_to_media(
 
     mapped: list[dict[str, Any]] = []
     for index, candidate in enumerate(candidates, start=1):
+        if not isinstance(candidate, dict):  # ported from PR #431
+            raise ValueError(f"candidate {index} must be an object")
         try:
             start = parse_datetime(candidate["clip_start"]).astimezone(timezone.utc)
             end = parse_datetime(candidate["clip_end"]).astimezone(timezone.utc)
@@ -143,10 +150,17 @@ def map_candidates_to_media(
             raise ValueError(
                 f"candidate {index} has invalid score or peak_message_count"
             )
+        try:  # ported from PR #431: inf/nan must not leak OverflowError
+            score = int(raw_score)
+            peak_message_count = int(raw_peak_message_count)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                f"candidate {index} has invalid score or peak_message_count"
+            ) from exc
         mapped.append({
             "source_id": candidate_source,
-            "score": int(raw_score),
-            "peak_message_count": int(raw_peak_message_count),
+            "score": score,
+            "peak_message_count": peak_message_count,
             "peak_window_start": str(candidate.get("peak_window_start", "")),
             "clip_start_utc": start.isoformat(),
             "clip_end_utc": end.isoformat(),
@@ -162,6 +176,22 @@ def map_candidates_to_media(
     return mapped
 
 
+def _safe_cleanup_error_detail(path: Path, error: OSError) -> str:
+    """Format cleanup diagnostics without trusting exception/path string methods.
+
+    Ported from PR #436.
+    """
+    try:
+        path_label = str(path)
+    except Exception:
+        path_label = "<unavailable path>"
+    try:
+        error_label = str(error)
+    except Exception:
+        error_label = "<unavailable error detail>"
+    return f"{path_label}: {type(error).__name__}: {error_label}"
+
+
 def _write_texts_no_overwrite(files: dict[Path, str]) -> None:
     """Stage all text outputs, then publish without replacing existing files."""
     staged: list[tuple[Path, Path]] = []
@@ -174,10 +204,12 @@ def _write_texts_no_overwrite(files: dict[Path, str]) -> None:
                 prefix=f".{target.name}.", suffix=".tmp", delete=False,
             ) as handle:
                 temporary = Path(handle.name)
+                # Ported from PR #428: track immediately so write/flush/fsync
+                # failure still cleans up the created temporary file.
+                staged.append((temporary, target))
                 handle.write(content)
                 handle.flush()
                 os.fsync(handle.fileno())
-            staged.append((temporary, target))
 
         for temporary, target in staged:
             os.link(temporary, target)
@@ -191,12 +223,39 @@ def _write_texts_no_overwrite(files: dict[Path, str]) -> None:
                 pass
         raise
     finally:
+        # Ported from PR #433: attempt every cleanup, never mask the
+        # primary publication error with a secondary cleanup failure.
+        cleanup_errors: list[tuple[Path, OSError]] = []
+        active_error = sys.exc_info()[1]
         for temporary, _ in staged:
-            temporary.unlink(missing_ok=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                cleanup_errors.append((temporary, cleanup_error))
+        if cleanup_errors:
+            detail = "; ".join(
+                _safe_cleanup_error_detail(path, error)
+                for path, error in cleanup_errors
+            )
+            message = f"clip-pack staging cleanup failed: {detail}"
+            if active_error is None:
+                raise OSError(message) from cleanup_errors[0][1]
+            if hasattr(active_error, "add_note"):
+                active_error.add_note(message)
+            else:
+                try:
+                    setattr(active_error, "staging_cleanup_errors", tuple(cleanup_errors))
+                except Exception:
+                    pass
 
 
 def write_clip_pack(rows: list[dict[str, Any]], output_dir: str | Path) -> tuple[Path, Path]:
-    destination = Path(output_dir).expanduser()
+    try:
+        destination = Path(output_dir).expanduser()
+    except RuntimeError as exc:  # ported from PR #432
+        raise OSError(
+            f"cannot resolve clip-pack output directory {output_dir!s}: {exc}"
+        ) from exc
     destination.mkdir(parents=True, exist_ok=True)
     csv_path = destination / "clip_candidates.csv"
     markdown_path = destination / "clip_candidates.md"

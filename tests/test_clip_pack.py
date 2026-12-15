@@ -217,5 +217,80 @@ class ClipPackTests(unittest.TestCase):
             self.assertFalse(output_dir.exists())
 
 
+    # --- Batch 41 ports: PR #428/#431/#432/#433/#436/#438 ---
+    def test_clock_anchor_home_expansion_failure_is_reported_as_oserror(self) -> None:
+        with patch.object(Path, "expanduser", side_effect=RuntimeError("home directory unavailable")):
+            with self.assertRaisesRegex(OSError, "cannot resolve clock-anchor file path"):
+                load_clock_sync("~/clock_anchors.json")
+
+    def test_rejects_non_object_candidate_records(self) -> None:
+        with self.assertRaisesRegex(ValueError, "candidate 1 must be an object"):
+            map_candidates_to_media([None], self.origin)
+
+    def test_rejects_non_finite_integer_metadata_without_leaking_overflow(self) -> None:
+        for field in ("score", "peak_message_count"):
+            with self.subTest(field=field):
+                candidate = self.candidate()
+                candidate[field] = float("inf")
+                with self.assertRaisesRegex(ValueError, "invalid score or peak_message_count"):
+                    map_candidates_to_media([candidate], self.origin)
+
+    def test_output_dir_home_expansion_failure_is_reported_as_oserror(self) -> None:
+        rows = map_candidates_to_media([self.candidate()], self.origin)
+        with patch.object(Path, "expanduser", side_effect=RuntimeError("home directory unavailable")):
+            with self.assertRaisesRegex(OSError, "cannot resolve clip-pack output directory"):
+                write_clip_pack(rows, "~/clip_pack")
+
+    def test_staging_fsync_failure_removes_created_temporary_file(self) -> None:
+        rows = map_candidates_to_media([self.candidate()], self.origin)
+        with tempfile.TemporaryDirectory() as folder:
+            with patch("backend.app.clip_pack.os.fsync", side_effect=OSError("simulated staging fsync failure")):
+                with self.assertRaisesRegex(OSError, "simulated staging fsync failure"):
+                    write_clip_pack(rows, folder)
+            self.assertEqual(list(Path(folder).glob(".*.tmp")), [])
+            self.assertFalse((Path(folder) / "clip_candidates.csv").exists())
+            self.assertFalse((Path(folder) / "clip_candidates.md").exists())
+
+    def test_staging_cleanup_attempts_every_file_and_reports_failures(self) -> None:
+        from backend.app.clip_pack import _write_texts_no_overwrite
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            first, second = root / "first.txt", root / "second.txt"
+            real_unlink = Path.unlink
+            attempted, failed_once = [], {"value": False}
+            def fail_first(path, *args, **kwargs):
+                if path.name.startswith(".first.txt.") and not failed_once["value"]:
+                    failed_once["value"] = True
+                    attempted.append(path)
+                    raise PermissionError("simulated locked staging file")
+                if path.name.startswith((".first.txt.", ".second.txt.")):
+                    attempted.append(path)
+                return real_unlink(path, *args, **kwargs)
+            with patch.object(Path, "unlink", new=fail_first):
+                with self.assertRaisesRegex(OSError, "staging cleanup failed"):
+                    _write_texts_no_overwrite({first: "one", second: "two"})
+            self.assertTrue(first.exists() and second.exists())
+            self.assertEqual(len(attempted), 2)
+
+    def test_cleanup_diagnostic_survives_broken_exception_string(self) -> None:
+        from backend.app.clip_pack import _write_texts_no_overwrite
+        class BrokenStringOSError(OSError):
+            def __str__(self) -> str:
+                raise RuntimeError("broken exception formatter")
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "result.txt"
+            real_unlink = Path.unlink
+            def fail_cleanup(path, *args, **kwargs):
+                if path.name.startswith(".result.txt.") and path.name.endswith(".tmp"):
+                    raise BrokenStringOSError("hidden cleanup detail")
+                return real_unlink(path, *args, **kwargs)
+            with patch.object(Path, "unlink", new=fail_cleanup):
+                with self.assertRaisesRegex(OSError, "staging cleanup failed") as caught:
+                    _write_texts_no_overwrite({target: "published"})
+            self.assertEqual(target.read_text(encoding="utf-8"), "published")
+            self.assertIsInstance(caught.exception.__cause__, BrokenStringOSError)
+            self.assertIn("BrokenStringOSError", str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
