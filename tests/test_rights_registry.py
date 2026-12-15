@@ -81,6 +81,59 @@ class SourceRightsRegistryTests(unittest.TestCase):
         self.assertEqual([e["action"] for e in events], ["registered", "revoked"])
         self.assertIn("permission-email-2026-11-19", str(events[0]))
 
+    def test_accepts_unambiguous_source_urls(self):
+        # Draft PRs #373/#375/#376: DNS/IDNA names, canonical IP literals,
+        # a terminal-dot FQDN, and an explicit valid port stay accepted.
+        accepted = [
+            "https://example.com/video",
+            "http://sub.example.co.uk:8080/video?x=1",
+            "https://example.com./video",
+            "https://münchen.example/video",
+            "https://127.0.0.1/video",
+            "https://[2001:db8::1]/video",
+            "HTTPS://example.com/video",
+        ]
+        for index, url in enumerate(accepted):
+            with self.subTest(url=url):
+                record = dict(self.record, source_id=f"ok-{index}", source_url=url)
+                self.registry.register(record)
+                result = self.registry.authorize(
+                    f"ok-{index}", "publish", "youtube", at=self.now)
+                self.assertEqual(result["source_url"], url)
+
+    def test_rejects_ambiguous_or_malformed_source_urls(self):
+        # A plain scheme-prefix check used to accept every one of these:
+        # embedded credentials, malformed DNS labels, scoped IPv6, and
+        # shorthand/octal/hex numeric hosts URL parsers read differently.
+        rejected = [
+            "https://user:pass@example.com/video",
+            "https://@example.com/video",
+            "https://exam ple.com/video",
+            "https://example.com\\@evil.example/video",
+            "https://-example.com/video",
+            "https://example-.com/video",
+            "https://exam_ple.com/video",
+            "https://example..com/video",
+            "https://.example.com/video",
+            "https://[fe80::1%25eth0]/video",
+            "https://[fe80::1%eth0]/video",
+            "https://127.1/video",
+            "https://0x7f000001/video",
+            "https://0177.0.0.1/video",
+            "https://256.0.0.1/video",
+            "https://example.123/video",
+            "https://example.com:99999/video",
+            "https://example.com:abc/video",
+            "javascript:alert(1)",
+            "https:///video",
+            "example.com/video",
+        ]
+        for index, url in enumerate(rejected):
+            with self.subTest(url=url):
+                record = dict(self.record, source_id=f"bad-{index}", source_url=url)
+                with self.assertRaisesRegex(ValueError, "source_url"):
+                    self.registry.register(record)
+
     def test_rejects_naive_timestamps(self):
         invalid = dict(self.record, valid_from="2026-11-19T08:00:00")
         with self.assertRaises(ValueError):
