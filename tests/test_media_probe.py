@@ -39,6 +39,19 @@ class MediaProbeTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         probe_media(media)
 
+    def test_require_audio_rejects_silent_and_accepts_audio(self):
+        with tempfile.TemporaryDirectory() as folder:
+            media = Path(folder) / "sample.mp4"; media.write_bytes(b"synthetic")
+            with patch("backend.app.media_probe.subprocess.run") as run:
+                run.return_value.stdout = '{"format":{"duration":"10"},"streams":[{"codec_type":"video"}]}'
+                self.assertFalse(probe_media(media).has_audio)
+                with self.assertRaisesRegex(ValueError, "audio stream"):
+                    probe_media(media, require_audio=True)
+                run.return_value.stdout = '{"format":{"duration":"10"},"streams":[{"codec_type":"video"},{"codec_type":"audio"}]}'
+                self.assertTrue(probe_media(media, require_audio=True).has_audio)
+            with self.assertRaises(TypeError):
+                probe_media(media, require_audio="yes")
+
     def test_reports_missing_ffprobe(self):
         with tempfile.TemporaryDirectory() as folder:
             media = Path(folder) / "sample.mp4"
