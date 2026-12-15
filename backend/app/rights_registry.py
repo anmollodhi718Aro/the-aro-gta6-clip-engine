@@ -5,14 +5,111 @@ authenticate the grantor or determine whether permission is legally sufficient.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 ALLOWED_USES = frozenset({"analyze", "edit", "publish"})
+
+
+def _ends_in_ipv4_number(label: str) -> bool:
+    """Match the WHATWG URL Standard's IPv4-number suffix forms."""
+    lowered = label.lower()
+    if not lowered.isascii():
+        return False
+    # The URL Standard first recognizes all-decimal labels (including
+    # malformed octal-looking values such as "09", which fail later when
+    # the complete host is parsed as IPv4).
+    if lowered.isdecimal():
+        return True
+    # Its IPv4-number parser also accepts 0x-prefixed hexadecimal forms,
+    # including the empty suffix ("0x"), and leading-zero octal forms.
+    if lowered.startswith("0x"):
+        return all(character in "0123456789abcdef" for character in lowered[2:])
+    if len(lowered) > 1 and lowered.startswith("0"):
+        return all(character in "01234567" for character in lowered[1:])
+    return False
+
+
+def _valid_hostname(hostname: str) -> bool:
+    """Accept DNS/IDNA names and IP literals without ambiguous forms."""
+    # Scoped IPv6 literals are deliberately unsupported at this registry
+    # boundary. A zone identifier names a host-local interface, not a
+    # portable source host, and URL consumers handle encoded/raw zone
+    # identifiers inconsistently, so reject percent signs before parsing.
+    if "%" in hostname:
+        return False
+    if ":" in hostname:
+        try:
+            ipaddress.IPv6Address(hostname)
+            return True
+        except ValueError:
+            return False
+    try:
+        ascii_hostname = hostname.encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    # A single terminal dot is the conventional fully-qualified DNS form.
+    if ascii_hostname.endswith("."):
+        ascii_hostname = ascii_hostname[:-1]
+    if not ascii_hostname or len(ascii_hostname) > 253:
+        return False
+    # URL consumers can interpret shorthand, octal, hexadecimal, or invalid
+    # dotted-decimal numeric hosts differently. Accept only canonical IPv4
+    # literals when the final label has a URL-parser numeric form.
+    if _ends_in_ipv4_number(ascii_hostname.rsplit(".", 1)[-1]):
+        try:
+            ipaddress.IPv4Address(ascii_hostname)
+            return True
+        except ValueError:
+            return False
+    labels = ascii_hostname.split(".")
+    return all(
+        label
+        and len(label) <= 63
+        and label[0].isalnum()
+        and label[-1].isalnum()
+        and all(character.isalnum() or character == "-" for character in label)
+        for label in labels
+    )
+
+
+def _validate_source_url(source_url: str) -> str:
+    """Return the stripped URL only if it is an unambiguous http(s) URL.
+
+    The recorded source_url is evidence metadata other tools may open or
+    display, so it must not smuggle credentials, whitespace/control
+    characters, backslash host confusion, or a malformed/ambiguous host
+    past a plain scheme-prefix check (draft PRs #373/#375/#376).
+    """
+    url = source_url.strip()
+    if not url or any(
+        character.isspace() or ord(character) < 0x20 or ord(character) == 0x7F
+        for character in url
+    ) or "\\" in url:
+        raise ValueError("source_url must be an http(s) URL")
+    try:
+        parsed = urlsplit(url)
+        hostname = parsed.hostname
+        # Accessing .port raises for a non-numeric or out-of-range port.
+        parsed.port
+    except ValueError:
+        raise ValueError("source_url must be an http(s) URL") from None
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.netloc
+        or not hostname
+        or not _valid_hostname(hostname)
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError("source_url must be an http(s) URL")
+    return url
 
 
 def _time(value: str | datetime) -> datetime:
@@ -84,9 +181,7 @@ class SourceRightsRegistry:
         platforms = sorted({str(x).strip().lower() for x in record["platforms"] if str(x).strip()})
         if not platforms:
             raise ValueError("at least one permitted platform is required")
-        source_url = str(record["source_url"]).strip()
-        if not source_url.startswith(("https://", "http://")):
-            raise ValueError("source_url must be an http(s) URL")
+        source_url = _validate_source_url(str(record["source_url"]))
         values = (
             str(record["source_id"]).strip(), source_url, str(record["grantor"]).strip(),
             str(record["evidence_ref"]).strip(), json.dumps(sorted(uses)),
