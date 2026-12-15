@@ -156,6 +156,10 @@ python -m backend.app.content_preflight output/gta6_short.json \
 
 For each declared third-party visual, the preflight requires both `edit` and `publish` scope on the target platform. A matching record is metadata only, not legal verification. All included music, game publisher, guest and other third-party rights need separate review. Credit and a disclaimer do not replace permission.
 
+## Optional YouTube uploader: private-only owner approval
+
+The optional OAuth uploader stages one locally supplied, authorized video as **PRIVATE only**; unlisted/public upload requests are rejected before any OAuth or API work, and any later visibility change is a separate owner action in YouTube Studio. Approval and upload are two separate invocations: `--approve-clip` authenticates the destination owner (verified Google OIDC subject plus `channels.list(mine=true)` channel, matched against a `.secrets/` destination profile or legacy local environment configuration), asks for `APPROVE PRIVATE <clip_id>`, and records a non-overwritable, expiring approval bound to the exact video SHA-256 without uploading. A separate `--upload --owner-approved --confirm-rights` invocation re-verifies identity, approval, and live SQLite publish grants immediately before `videos.insert`, sends the exact approved bytes (bounded by `--max-upload-bytes`, 256 MiB by default), and counts success only when YouTube's response confirms PRIVATE visibility. Keep OAuth client files, tokens, profiles, and approval records local under `.secrets/` and out of Git. See [YouTube Upload Adapter](docs/YOUTUBE_UPLOAD.md) for the full procedure and limits.
+
 ## Seven-day creator activity watchlist
 
 Supply evidence-backed metrics; the tool does not scrape creators or download media.
@@ -230,7 +234,7 @@ GitHub Actions runs the same compile and unittest discovery workflow on pull req
 - YouTube chat access does not provide the stream's video bytes. Video must be separately supplied as a local file with adequate rights.
 - No fully automatic chat-to-video synchronization: mapping requires a manually measured single origin or at least three calibration anchors; the clock fit refuses extrapolation.
 - No packaged Windows desktop installer; the current unified app is a local Python HTTP dashboard.
-- The optional OAuth uploader is implemented, but owner-side Google Cloud setup and a private/unlisted end-to-end upload test remain outstanding.
+- The optional OAuth uploader is implemented (PRIVATE staging only, with OAuth-bound per-clip approval), but owner-side Google Cloud setup and an authorized PRIVATE end-to-end acceptance upload remain outstanding. No real upload has been performed or accepted through it yet.
 - No automatic posting, background cloud worker, billing, or monetization guarantee.
 - The creator watchlist only ranks supplied, evidence-backed metrics.
 - A score or successful rights-metadata preflight is not an upload or monetization approval.
