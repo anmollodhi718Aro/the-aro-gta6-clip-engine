@@ -37,6 +37,11 @@ DACL, so the OAuth token directory and file get a protected DACL limited
 to the current user and LocalSystem, read back and verified fail-closed
 before a token is read or persisted. Draft PR #385's bounded disk
 snapshot is superseded by the batch 52/53 bounded exact-bytes payload.
+Batch 63 (draft PRs #342/#353/#354): the rights report, OAuth token and
+OAuth client configuration are read through a checked no-follow descriptor
+with a size ceiling and before/after identity+signature verification, so a
+symlink swap, FIFO, oversized file or mid-read mutation fails closed instead
+of substituting the record the gates were validated on.
 """
 from __future__ import annotations
 
@@ -63,6 +68,8 @@ OAUTH_SCOPES = ["openid", CHANNEL_READ_SCOPE, UPLOAD_SCOPE]
 DEFAULT_CATEGORY_ID = "20"  # Gaming
 DEFAULT_MAX_UPLOAD_BYTES = 256 * 1024 * 1024
 UPLOAD_READ_CHUNK_BYTES = 1024 * 1024
+MAX_RIGHTS_REPORT_BYTES = 4 * 1024 * 1024
+MAX_OAUTH_JSON_BYTES = 1024 * 1024
 
 
 def _validate_max_upload_bytes(value: int) -> int:
@@ -91,6 +98,81 @@ def _read_stream_with_limit(source: Any, max_upload_bytes: int) -> bytes:
             )
         chunks.append(chunk)
         total += len(chunk)
+
+
+def _read_stable_regular_file(
+    path: str | Path, *, max_bytes: int, label: str
+) -> bytes:
+    """Read a small local JSON record fail-closed.
+
+    The path is lstat-checked, opened with O_NOFOLLOW/O_NONBLOCK where the
+    platform provides them, and read only through that descriptor. The
+    descriptor identity must match the lstat identity, the payload is
+    bounded incrementally (growth after the stat cannot bypass the ceiling),
+    and the file signature plus the path identity are re-verified after the
+    read so a mid-read mutation or replacement is rejected. A missing file
+    keeps raising FileNotFoundError for existing callers.
+    """
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer")
+    target = Path(path).expanduser()
+    info = target.lstat()  # FileNotFoundError propagates deliberately.
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise PermissionError(f"{label} must be a regular local file, not a symlink")
+    if info.st_size > max_bytes:
+        raise PermissionError(f"{label} exceeds the {max_bytes}-byte limit")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        descriptor = os.open(target, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise PermissionError(f"{label} is missing or unreadable") from exc
+    try:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode):
+            raise PermissionError(f"{label} must be a regular local file, not a symlink")
+        if (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino):
+            raise PermissionError(f"{label} changed while opening")
+        signature = (
+            opened.st_dev, opened.st_ino, opened.st_size,
+            opened.st_mtime_ns, opened.st_ctime_ns,
+        )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, min(UPLOAD_READ_CHUNK_BYTES, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise PermissionError(f"{label} exceeds the {max_bytes}-byte limit")
+            chunks.append(chunk)
+        after = os.fstat(descriptor)
+        after_signature = (
+            after.st_dev, after.st_ino, after.st_size,
+            after.st_mtime_ns, after.st_ctime_ns,
+        )
+        if after_signature != signature or total != opened.st_size:
+            raise PermissionError(f"{label} changed while reading")
+    except PermissionError:
+        raise
+    except OSError as exc:
+        raise PermissionError(f"{label} is missing or unreadable") from exc
+    finally:
+        os.close(descriptor)
+    try:
+        current = target.lstat()
+    except OSError as exc:
+        raise PermissionError(f"{label} changed while reading") from exc
+    if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino) or stat.S_ISLNK(current.st_mode):
+        raise PermissionError(f"{label} changed while reading")
+    return b"".join(chunks)
 
 
 _PROFILE_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -290,8 +372,11 @@ def validate_destination_approval_path(
 
 
 def load_rights_report(path: str | Path) -> dict[str, Any]:
-    report_path = Path(path).expanduser()
-    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    payload = json.loads(
+        _read_stable_regular_file(
+            path, max_bytes=MAX_RIGHTS_REPORT_BYTES, label="rights report"
+        ).decode("utf-8")
+    )
     if not isinstance(payload, dict):
         raise ValueError("rights report must be a JSON object")
     if payload.get("status") != "ready_for_human_review":
@@ -411,11 +496,13 @@ def validate_upload(
 
 
 def _load_json_record(path: str | Path, label: str) -> dict[str, Any]:
-    record_path = Path(path).expanduser()
-    info = record_path.lstat()
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"{label} must be a regular local file")
-    payload = json.loads(record_path.read_text(encoding="utf-8"))
+    try:
+        raw = _read_stable_regular_file(
+            path, max_bytes=MAX_OAUTH_JSON_BYTES, label=label
+        )
+    except PermissionError as exc:
+        raise ValueError(str(exc)) from exc
+    payload = json.loads(raw.decode("utf-8"))
     if not isinstance(payload, dict):
         raise ValueError(f"{label} must be a JSON object")
     return payload
@@ -592,9 +679,14 @@ def _authorize_google(client_secrets: Path, token_path: Path, *, persist_token: 
     if token_path.is_file():
         _secure_windows_token_path(token_path.parent, is_directory=True)
         _secure_windows_token_path(token_path, is_directory=False)
+        token_payload = _read_stable_regular_file(
+            token_path, max_bytes=MAX_OAUTH_JSON_BYTES, label="OAuth token file"
+        )
         try:
-            credentials = Credentials.from_authorized_user_file(str(token_path), OAUTH_SCOPES)
-        except (OSError, ValueError):
+            credentials = Credentials.from_authorized_user_info(
+                json.loads(token_payload.decode("utf-8")), OAUTH_SCOPES
+            )
+        except (UnicodeDecodeError, ValueError):
             credentials = None
 
     if credentials and credentials.expired and credentials.refresh_token:
@@ -607,7 +699,14 @@ def _authorize_google(client_secrets: Path, token_path: Path, *, persist_token: 
             raise FileNotFoundError(
                 f"OAuth client file not found: {client_secrets}. Create a Desktop OAuth client in Google Cloud and store it locally."
             )
-        flow = InstalledAppFlow.from_client_secrets_file(str(client_secrets), OAUTH_SCOPES)
+        client_config = json.loads(
+            _read_stable_regular_file(
+                client_secrets,
+                max_bytes=MAX_OAUTH_JSON_BYTES,
+                label="OAuth client configuration",
+            ).decode("utf-8")
+        )
+        flow = InstalledAppFlow.from_client_config(client_config, OAUTH_SCOPES)
         credentials = flow.run_local_server(
             host="127.0.0.1", port=0, open_browser=True,
             authorization_prompt_message="Authorize THE ARO Studio in your browser: {url}",
@@ -620,7 +719,13 @@ def _authorize_google(client_secrets: Path, token_path: Path, *, persist_token: 
 def _oauth_client_id(client_secrets: Path) -> str:
     """Read only the OAuth client ID needed to validate the OIDC audience."""
     try:
-        config = json.loads(client_secrets.expanduser().read_text(encoding="utf-8"))
+        config = json.loads(
+            _read_stable_regular_file(
+                client_secrets,
+                max_bytes=MAX_OAUTH_JSON_BYTES,
+                label="OAuth client configuration",
+            ).decode("utf-8")
+        )
         client_config = config.get("installed", config.get("web", {}))
     except (OSError, json.JSONDecodeError, AttributeError) as exc:
         raise PermissionError("OAuth client configuration is unreadable") from exc
