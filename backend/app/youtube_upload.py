@@ -636,7 +636,8 @@ Write-Output 'ARO_TOKEN_ACL_VERIFIED'
         )
         stderr_excerpt = re.sub(
             r"(?i)\b(authorization|bearer|password|passwd|pwd|token|secret|"
-            r"client_secret|private[_-]?key|api[_-]?key|access[_-]?key)\b"
+            r"client_secret|private[_-]?key|secret[_-]?key|api[_-]?secret|api[_-]?key|"
+            r"access[_-]?(?:key|token)|refresh[_-]?token|id[_-]?token|oauth[_-]?token)\b"
             r"(\s*[:=]\s*)('[^']*'|\"[^\"]*\"|[^\s,;]+)",
             r"\1\2[REDACTED]",
             stderr_excerpt,

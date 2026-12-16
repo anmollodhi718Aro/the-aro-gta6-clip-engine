@@ -245,7 +245,7 @@ class YouTubeDestinationSetupTests(unittest.TestCase):
         token_file.write_text("{}", encoding="utf-8")
         stderr = (
             "Access denied; Authorization: Bearer super-secret-value "
-            "client_secret=private-value; " + ("diagnostic " * 100)
+            "client_secret=private-value access_token=access-value; " + ("diagnostic " * 100)
         )
         completed = SimpleNamespace(returncode=5, stdout="", stderr=stderr)
         with patch("backend.app.youtube_upload.subprocess.run", return_value=completed):
@@ -259,6 +259,7 @@ class YouTubeDestinationSetupTests(unittest.TestCase):
         self.assertIn("[REDACTED]", message)
         self.assertNotIn("super-secret-value", message)
         self.assertNotIn("private-value", message)
+        self.assertNotIn("access-value", message)
         excerpt = message.split("stderr excerpt: ", 1)[1].rstrip(")")
         self.assertLessEqual(len(excerpt), 500)
 
