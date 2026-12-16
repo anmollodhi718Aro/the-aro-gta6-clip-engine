@@ -19,6 +19,8 @@ class YouTubeDestinationSetupTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
+        if os.name == "nt":
+            _secure_windows_token_path(self.root, is_directory=True)
         self.client = self.root / "client-secret.json"
         self.client.write_text('{"installed": {"client_id": "test-client"}}', encoding="utf-8")
 
@@ -230,13 +232,53 @@ class YouTubeDestinationSetupTests(unittest.TestCase):
             SimpleNamespace(returncode=0, stdout="unexpected", stderr=""),
         ):
             with patch("backend.app.youtube_upload.subprocess.run", return_value=completed):
-                with self.assertRaisesRegex(PermissionError, "ACL is not restricted"):
+                with self.assertRaises(PermissionError):
                     _secure_windows_token_path(token_file, is_directory=False, platform_name="nt")
         with patch(
             "backend.app.youtube_upload.subprocess.run", side_effect=OSError("no powershell")
         ):
             with self.assertRaisesRegex(PermissionError, "could not be verified"):
                 _secure_windows_token_path(self.root, is_directory=True, platform_name="nt")
+
+    def test_windows_token_acl_helper_reports_sanitized_powershell_failure(self):
+        token_file = self.root / "token.json"
+        token_file.write_text("{}", encoding="utf-8")
+        stderr = (
+            "Access denied; Authorization: Bearer super-secret-value "
+            "client_secret=private-value access_token=access-value; " + ("diagnostic " * 100)
+        )
+        completed = SimpleNamespace(returncode=5, stdout="", stderr=stderr)
+        with patch("backend.app.youtube_upload.subprocess.run", return_value=completed):
+            with self.assertRaises(PermissionError) as caught:
+                _secure_windows_token_path(
+                    token_file, is_directory=False, platform_name="nt"
+                )
+        message = str(caught.exception)
+        self.assertIn("exit code 5", message)
+        self.assertIn("stderr excerpt:", message)
+        self.assertIn("[REDACTED]", message)
+        self.assertNotIn("super-secret-value", message)
+        self.assertNotIn("private-value", message)
+        self.assertNotIn("access-value", message)
+        excerpt = message.split("stderr excerpt: ", 1)[1].rstrip(")")
+        self.assertLessEqual(len(excerpt), 500)
+
+    def test_windows_token_acl_helper_distinguishes_readback_failure(self):
+        token_file = self.root / "token.json"
+        token_file.write_text("{}", encoding="utf-8")
+        completed = SimpleNamespace(
+            returncode=0, stdout="unexpected-output-with-sensitive-detail", stderr=""
+        )
+        with patch("backend.app.youtube_upload.subprocess.run", return_value=completed):
+            with self.assertRaises(PermissionError) as caught:
+                _secure_windows_token_path(
+                    token_file, is_directory=False, platform_name="nt"
+                )
+        message = str(caught.exception)
+        self.assertIn("read-back verification failed", message)
+        self.assertIn("stdout marker state: marker_missing", message)
+        self.assertNotIn("unexpected-output", message)
+        self.assertNotIn("sensitive-detail", message)
 
     def test_windows_token_acl_helper_is_noop_off_windows(self):
         with patch("backend.app.youtube_upload.subprocess.run") as run:
