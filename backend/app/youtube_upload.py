@@ -643,6 +643,17 @@ Write-Output 'ARO_TOKEN_ACL_VERIFIED'
             stderr_excerpt,
         )
         stderr_excerpt = re.sub(
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+            "[REDACTED PRIVATE KEY]",
+            stderr_excerpt,
+            flags=re.DOTALL,
+        )
+        stderr_excerpt = re.sub(
+            r"\b[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+            "[REDACTED JWT]",
+            stderr_excerpt,
+        )
+        stderr_excerpt = re.sub(
             r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,}|"
             r"AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b",
             "[REDACTED]",
