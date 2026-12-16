@@ -32,6 +32,11 @@ Batch 57 (draft PRs #300/#305): a symlinked .secrets directory or token
 directory cannot redirect profile tokens outside the secrets area, the
 profile config is read through the same checked descriptor it was
 validated on, and token paths are canonical (Windows 8.3-alias safe).
+Batch 62 (draft PR #378): on Windows, POSIX mode bits do not restrict a
+DACL, so the OAuth token directory and file get a protected DACL limited
+to the current user and LocalSystem, read back and verified fail-closed
+before a token is read or persisted. Draft PR #385's bounded disk
+snapshot is superseded by the batch 52/53 bounded exact-bytes payload.
 """
 from __future__ import annotations
 
@@ -42,6 +47,7 @@ import mimetypes
 import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -266,8 +272,11 @@ def validate_destination_approval_path(
         raise PermissionError(
             "destination profiles require a profile-specific --approval-record path"
         )
+    approval_parent = approval_record_path.expanduser().parent
+    if approval_parent.is_symlink():
+        raise PermissionError("approval record directory must not be a symbolic link")
     try:
-        resolved_parent = approval_record_path.expanduser().parent.resolve()
+        resolved_parent = approval_parent.resolve()
     except (OSError, RuntimeError, ValueError) as exc:
         raise PermissionError(
             "approval record must be stored in a directory named for "
@@ -467,6 +476,74 @@ def require_authenticated_upload(
     return channel_id
 
 
+def _secure_windows_token_path(
+    path: Path, *, is_directory: bool, platform_name: str | None = None
+) -> None:
+    """Set and verify a Windows DACL limited to the current user and LocalSystem.
+
+    No-op off Windows (POSIX callers enforce owner-only mode bits). The path
+    travels through the environment, never string interpolation, so spaces
+    or quotes in a profile path cannot inject PowerShell. Any failure to
+    set or read back the exact two-principal DACL is fail-closed.
+    """
+    if (platform_name or os.name) != "nt":
+        return
+    target = Path(path).resolve(strict=True)
+    metadata = target.lstat()
+    if is_directory and not stat.S_ISDIR(metadata.st_mode):
+        raise PermissionError("Windows OAuth token directory is not a directory")
+    if not is_directory and not stat.S_ISREG(metadata.st_mode):
+        raise PermissionError("Windows OAuth token path is not a regular file")
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$path = $env:ARO_TOKEN_ACL_PATH
+$ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$systemSid = New-Object Security.Principal.SecurityIdentifier('S-1-5-18')
+$acl = Get-Acl -LiteralPath $path
+$acl.SetAccessRuleProtection($true, $false)
+$acl.SetOwner($ownerSid)
+foreach ($existingRule in @($acl.Access)) { [void]$acl.RemoveAccessRuleSpecific($existingRule) }
+$inheritance = [Security.AccessControl.InheritanceFlags]::None
+if ($env:ARO_TOKEN_ACL_DIRECTORY -eq '1') {
+    $inheritance = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
+}
+$propagation = [Security.AccessControl.PropagationFlags]::None
+$allow = [Security.AccessControl.AccessControlType]::Allow
+$full = [Security.AccessControl.FileSystemRights]::FullControl
+$acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($ownerSid, $full, $inheritance, $propagation, $allow)))
+$acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($systemSid, $full, $inheritance, $propagation, $allow)))
+Set-Acl -LiteralPath $path -AclObject $acl
+$verified = Get-Acl -LiteralPath $path
+if (-not $verified.AreAccessRulesProtected) { throw 'ACL inheritance is still enabled' }
+if ($verified.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $ownerSid.Value) { throw 'Unexpected token path owner' }
+$rules = @($verified.Access)
+if ($rules.Count -ne 2) { throw 'Unexpected token path ACL entry count' }
+$seen = @{}
+foreach ($rule in $rules) {
+    $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+    if ($rule.IsInherited -or $rule.AccessControlType -ne $allow -or $rule.FileSystemRights -ne $full) { throw 'Unexpected token path ACL rule' }
+    if ($sid -ne $ownerSid.Value -and $sid -ne $systemSid.Value) { throw 'Unexpected token path ACL principal' }
+    $seen[$sid] = $true
+}
+if (-not $seen.ContainsKey($ownerSid.Value) -or -not $seen.ContainsKey($systemSid.Value)) { throw 'Required token path ACL principals are missing' }
+Write-Output 'ARO_TOKEN_ACL_VERIFIED'
+"""
+    env = os.environ.copy()
+    env["ARO_TOKEN_ACL_PATH"] = str(target)
+    env["ARO_TOKEN_ACL_DIRECTORY"] = "1" if is_directory else "0"
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            check=False, capture_output=True, text=True, timeout=20, env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PermissionError("Windows OAuth token ACL could not be verified") from exc
+    if result.returncode != 0 or result.stdout.strip() != "ARO_TOKEN_ACL_VERIFIED":
+        raise PermissionError(
+            "Windows OAuth token ACL is not restricted to the current user and LocalSystem"
+        )
+
+
 def _persist_oauth_token(token_path: Path, token_json: str) -> None:
     """Atomically persist an OAuth token with owner-only permissions."""
     target = Path(token_path).expanduser()
@@ -479,6 +556,7 @@ def _persist_oauth_token(token_path: Path, token_json: str) -> None:
     target = parent / target.name
     if target.is_symlink():
         raise PermissionError("OAuth token path must not be a symbolic link")
+    _secure_windows_token_path(parent, is_directory=True)
     fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -487,6 +565,7 @@ def _persist_oauth_token(token_path: Path, token_json: str) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp_name, target)
+        _secure_windows_token_path(target, is_directory=False)
         try:
             os.chmod(target, 0o600)
         except OSError:
@@ -496,7 +575,7 @@ def _persist_oauth_token(token_path: Path, token_json: str) -> None:
             os.unlink(temp_name)
 
 
-def _authorize_google(client_secrets: Path, token_path: Path):
+def _authorize_google(client_secrets: Path, token_path: Path, *, persist_token: bool = True):
     try:
         from google.auth.transport.requests import Request
         from google.oauth2.credentials import Credentials
@@ -511,6 +590,8 @@ def _authorize_google(client_secrets: Path, token_path: Path):
         raise PermissionError("OAuth token path must not be a symbolic link")
     credentials = None
     if token_path.is_file():
+        _secure_windows_token_path(token_path.parent, is_directory=True)
+        _secure_windows_token_path(token_path, is_directory=False)
         try:
             credentials = Credentials.from_authorized_user_file(str(token_path), OAUTH_SCOPES)
         except (OSError, ValueError):
@@ -531,7 +612,8 @@ def _authorize_google(client_secrets: Path, token_path: Path):
             host="127.0.0.1", port=0, open_browser=True,
             authorization_prompt_message="Authorize THE ARO Studio in your browser: {url}",
         )
-        _persist_oauth_token(token_path, credentials.to_json())
+        if persist_token:
+            _persist_oauth_token(token_path, credentials.to_json())
     return credentials
 
 
