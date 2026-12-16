@@ -625,11 +625,48 @@ Write-Output 'ARO_TOKEN_ACL_VERIFIED'
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise PermissionError("Windows OAuth token ACL could not be verified") from exc
-    if result.returncode != 0 or result.stdout.strip() != "ARO_TOKEN_ACL_VERIFIED":
-        raise PermissionError(
-            "Windows OAuth token ACL is not restricted to the current user and LocalSystem"
+    if result.returncode != 0:
+        # Surface only a bounded, credential-redacted diagnostic. PowerShell
+        # stderr is untrusted and may contain paths or credential-like values.
+        stderr_excerpt = result.stderr or ""
+        stderr_excerpt = re.sub(
+            r"(?i)\b(authorization|bearer|password|passwd|pwd|token|secret|"
+            r"client_secret|private[_-]?key|api[_-]?key|access[_-]?key)\b"
+            r"(\s*[:=]\s*)('[^']*'|\"[^\"]*\"|[^\s,;]+)",
+            r"\1\2[REDACTED]",
+            stderr_excerpt,
         )
-
+        stderr_excerpt = re.sub(
+            r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+",
+            "Bearer [REDACTED]",
+            stderr_excerpt,
+        )
+        stderr_excerpt = re.sub(
+            r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,}|"
+            r"AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b",
+            "[REDACTED]",
+            stderr_excerpt,
+        )
+        stderr_excerpt = re.sub(
+            r"(?i)([A-Z]:\\Users\\)[^\\\r\n]+",
+            r"\1[REDACTED]",
+            stderr_excerpt,
+        )
+        stderr_excerpt = " ".join(stderr_excerpt.split())[:500] or "(empty)"
+        raise PermissionError(
+            f"Windows OAuth token ACL PowerShell failed (exit code {result.returncode}; "
+            f"stderr excerpt: {stderr_excerpt})"
+        )
+    if result.stdout.strip() != "ARO_TOKEN_ACL_VERIFIED":
+        marker_state = (
+            "marker_present_but_unexpected"
+            if "ARO_TOKEN_ACL_VERIFIED" in (result.stdout or "")
+            else "marker_missing"
+        )
+        raise PermissionError(
+            "Windows OAuth token ACL read-back verification failed "
+            f"(stdout marker state: {marker_state})"
+        )
 
 def _persist_oauth_token(token_path: Path, token_json: str) -> None:
     """Atomically persist an OAuth token with owner-only permissions."""
