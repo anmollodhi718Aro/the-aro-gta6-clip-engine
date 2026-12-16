@@ -16,6 +16,7 @@ from backend.app.youtube_owner_approval import (
 from backend.app.youtube_upload import (
     DEFAULT_MAX_UPLOAD_BYTES, _read_stream_with_limit,
     authenticated_channel_id, build_upload_body, load_publish_permission,
+    _oauth_client_id, _read_stable_regular_file,
     load_destination_profile, load_rights_report, load_upload_approval,
     _persist_oauth_token, require_authenticated_upload,
     require_report_publish_permissions, resolve_destination_identity, upload_video,
@@ -92,6 +93,52 @@ class YouTubeUploadTests(unittest.TestCase):
             load_rights_report(blocked)
         with self.assertRaises(FileNotFoundError):
             load_rights_report(self.root / "missing.json")
+
+
+    def test_rights_report_symlink_and_oversize_fail_closed(self):
+        link = self.root / "linked-report.json"
+        try:
+            link.symlink_to(self.report)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        with self.assertRaisesRegex(PermissionError, "regular local file"):
+            load_rights_report(link)
+        big = self.root / "big.json"
+        big.write_bytes(b"{" + b" " * (4 * 1024 * 1024) + b"}")
+        with self.assertRaisesRegex(PermissionError, "exceeds"):
+            load_rights_report(big)
+
+    def test_stable_read_rejects_mid_read_mutation_and_fifo(self):
+        target = self.root / "record.json"
+        target.write_text('{"a": 1}', encoding="utf-8")
+        real_read = os.read
+        mutated = []
+        def mutating_read(fd, count):
+            chunk = real_read(fd, count)
+            if chunk and not mutated:
+                mutated.append(True)
+                target.write_text('{"a": 222222}', encoding="utf-8")
+            return chunk
+        with patch("backend.app.youtube_upload.os.read", side_effect=mutating_read):
+            with self.assertRaisesRegex(PermissionError, "changed while reading"):
+                _read_stable_regular_file(target, max_bytes=1024, label="record")
+        if hasattr(os, "mkfifo"):
+            fifo = self.root / "record.fifo"
+            os.mkfifo(fifo)
+            with self.assertRaisesRegex(PermissionError, "regular local file"):
+                _read_stable_regular_file(fifo, max_bytes=1024, label="record")
+
+    def test_oauth_client_id_rejects_symlinked_config(self):
+        config = self.root / "client.json"
+        config.write_text(json.dumps({"installed": {"client_id": "abc"}}), encoding="utf-8")
+        self.assertEqual(_oauth_client_id(config), "abc")
+        link = self.root / "client-link.json"
+        try:
+            link.symlink_to(config)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        with self.assertRaisesRegex(PermissionError, "unreadable"):
+            _oauth_client_id(link)
 
     def test_rights_report_must_target_youtube_and_have_assets(self):
         report = json.loads(self.report.read_text(encoding="utf-8"))
