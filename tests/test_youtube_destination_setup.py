@@ -19,6 +19,8 @@ class YouTubeDestinationSetupTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
+        if os.name == "nt":
+            _secure_windows_token_path(self.root, is_directory=True)
         self.client = self.root / "client-secret.json"
         self.client.write_text('{"installed": {"client_id": "test-client"}}', encoding="utf-8")
 
