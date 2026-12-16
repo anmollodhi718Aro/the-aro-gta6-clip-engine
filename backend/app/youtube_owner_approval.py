@@ -27,6 +27,7 @@ from .rights_registry import SourceRightsRegistry
 # video unlisted/public is a separate owner action after inspecting the
 # private upload, never a mode of this approval/upload path.
 PRIVACY_LEVELS = frozenset({"private"})
+MAX_OWNER_APPROVAL_RECORD_BYTES = 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -246,9 +247,23 @@ def require_current_owner_approval(
                 )
             if (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino):
                 raise PermissionError("owner approval record changed while opening")
-            with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+            signature = (opened.st_dev, opened.st_ino, opened.st_size,
+                         getattr(opened, "st_mtime_ns", int(opened.st_mtime * 1_000_000_000)),
+                         getattr(opened, "st_ctime_ns", int(opened.st_ctime * 1_000_000_000)))
+            if opened.st_size > MAX_OWNER_APPROVAL_RECORD_BYTES:
+                raise PermissionError("owner approval record exceeds maximum size")
+            with os.fdopen(descriptor, "rb") as stream:
                 descriptor = -1
-                record = json.load(stream)
+                approval_bytes = stream.read(MAX_OWNER_APPROVAL_RECORD_BYTES + 1)
+                after = os.fstat(stream.fileno())
+            after_signature = (after.st_dev, after.st_ino, after.st_size,
+                               getattr(after, "st_mtime_ns", int(after.st_mtime * 1_000_000_000)),
+                               getattr(after, "st_ctime_ns", int(after.st_ctime * 1_000_000_000)))
+            if signature != after_signature:
+                raise PermissionError("owner approval record changed while reading")
+            if len(approval_bytes) > MAX_OWNER_APPROVAL_RECORD_BYTES:
+                raise PermissionError("owner approval record exceeds maximum size")
+            record = json.loads(approval_bytes.decode("utf-8"))
         finally:
             if descriptor >= 0:
                 os.close(descriptor)

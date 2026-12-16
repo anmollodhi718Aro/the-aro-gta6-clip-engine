@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from backend.app.rights_registry import SourceRightsRegistry
 from backend.app.youtube_owner_approval import (
+    MAX_OWNER_APPROVAL_RECORD_BYTES,
     AuthenticatedChannelOwner,
     require_current_owner_approval,
     sha256_bytes,
@@ -295,6 +296,16 @@ class OwnerApprovalTests(unittest.TestCase):
             self.gate(approval_path=self.root / "missing.json")
         self.record.write_text("[]", encoding="utf-8")
         with self.assertRaisesRegex(PermissionError, "unsupported schema"):
+            self.gate()
+
+    def test_invalid_utf8_approval_record_fails_closed(self):
+        self.record.write_bytes(b"\xff\xfe\x80")
+        with self.assertRaisesRegex(PermissionError, "missing or unreadable"):
+            self.gate()
+
+    def test_oversized_approval_record_fails_closed(self):
+        self.record.write_bytes(b" " * (MAX_OWNER_APPROVAL_RECORD_BYTES + 1))
+        with self.assertRaisesRegex(PermissionError, "exceeds maximum size"):
             self.gate()
 
     def test_expired_rights_fail_closed(self):
