@@ -630,15 +630,15 @@ Write-Output 'ARO_TOKEN_ACL_VERIFIED'
         # stderr is untrusted and may contain paths or credential-like values.
         stderr_excerpt = result.stderr or ""
         stderr_excerpt = re.sub(
+            r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+",
+            "Bearer [REDACTED]",
+            stderr_excerpt,
+        )
+        stderr_excerpt = re.sub(
             r"(?i)\b(authorization|bearer|password|passwd|pwd|token|secret|"
             r"client_secret|private[_-]?key|api[_-]?key|access[_-]?key)\b"
             r"(\s*[:=]\s*)('[^']*'|\"[^\"]*\"|[^\s,;]+)",
             r"\1\2[REDACTED]",
-            stderr_excerpt,
-        )
-        stderr_excerpt = re.sub(
-            r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+",
-            "Bearer [REDACTED]",
             stderr_excerpt,
         )
         stderr_excerpt = re.sub(
