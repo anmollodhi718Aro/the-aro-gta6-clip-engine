@@ -306,6 +306,50 @@ class ClipPackTests(unittest.TestCase):
             self.assertIsInstance(caught.exception.__cause__, BrokenStringOSError)
             self.assertIn("BrokenStringOSError", str(caught.exception))
 
+    def test_broken_cleanup_string_does_not_mask_primary_publication_error(self) -> None:
+        # Ported scenario from closed PR #437: a primary publication error
+        # is already active when staging cleanup fails with an exception
+        # whose __str__ is broken. The primary error must stay the raised
+        # exception and the cleanup failure must land in its notes with a
+        # safe fallback detail instead of masking it.
+        rows = map_candidates_to_media([self.candidate()], self.origin)
+
+        class BrokenStringOSError(OSError):
+            def __str__(self) -> str:
+                raise RuntimeError("diagnostic formatting failed")
+
+        with tempfile.TemporaryDirectory() as folder:
+            markdown_path = Path(folder) / "clip_candidates.md"
+            markdown_path.write_text("another run owns this file", encoding="utf-8")
+            real_unlink = Path.unlink
+            attempted = []
+
+            def fail_first_temp_cleanup(path, *args, **kwargs):
+                if path.suffix == ".tmp":
+                    attempted.append(path)
+                    if len(attempted) == 1:
+                        raise BrokenStringOSError()
+                return real_unlink(path, *args, **kwargs)
+
+            with patch.object(Path, "unlink", new=fail_first_temp_cleanup):
+                with self.assertRaisesRegex(OSError, "publication was incomplete") as caught:
+                    write_clip_pack(rows, folder)
+
+            self.assertEqual(len(attempted), 2)
+            self.assertEqual(
+                markdown_path.read_text(encoding="utf-8"),
+                "another run owns this file",
+            )
+            notes = getattr(caught.exception, "__notes__", [])
+            self.assertTrue(
+                any(
+                    "staging cleanup failed" in note
+                    and "BrokenStringOSError" in note
+                    and "<unavailable error detail>" in note
+                    for note in notes
+                ),
+                f"cleanup note missing or unsafe: {notes!r}",
+            )
 
 if __name__ == "__main__":
     unittest.main()
