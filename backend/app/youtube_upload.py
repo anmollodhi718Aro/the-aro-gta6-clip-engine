@@ -784,7 +784,7 @@ def upload_video(
     source_id: str,
     owner_approved: bool,
     rights_confirmed: bool,
-    max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
+    max_upload_bytes: int | None = None,
     expected_google_subject: str | None = None,
     expected_channel_id: str | None = None,
 ) -> dict[str, str]:
@@ -799,6 +799,14 @@ def upload_video(
         raise PermissionError(
             "this uploader only permits PRIVATE staging; "
             "public visibility is a separate owner action"
+        )
+    # The exact bytes are held in memory, so an actual upload must carry an
+    # explicit device-selected ceiling; there is no silent default here.
+    # Dry-run/approval validation keeps the conservative default instead.
+    if max_upload_bytes is None:
+        raise PermissionError(
+            "actual upload requires an explicit device-selected "
+            "--max-upload-bytes value"
         )
     # Bound the in-memory payload before any Google import/OAuth/API work:
     # validate the limit and stat-preflight the direct-call input too.
@@ -966,13 +974,23 @@ def main() -> int:
     parser.add_argument("--source-id", help="Source ID in the source-rights registry.")
     parser.add_argument("--rights-db", type=Path, default=Path("aro_studio_data/source_rights.sqlite3"),
                         help="SQLite source-rights registry.")
-    parser.add_argument("--max-upload-bytes", type=int, default=DEFAULT_MAX_UPLOAD_BYTES,
-                        help=f"Maximum local video size accepted (default: {DEFAULT_MAX_UPLOAD_BYTES} bytes). Set explicitly for the available memory budget.")
+    parser.add_argument("--max-upload-bytes", type=int, default=None,
+                        help="Required for --upload: choose a positive byte limit appropriate for this device's memory. Dry-run and approval-only commands use the conservative default.")
     parser.add_argument("--approve-clip", action="store_true",
                         help="Authenticate the channel owner and record explicit approval; does not upload.")
     args = parser.parse_args()
 
     try:
+        if args.upload and args.max_upload_bytes is None:
+            raise PermissionError(
+                "--upload requires an explicit device-selected "
+                "--max-upload-bytes value"
+            )
+        effective_max_upload_bytes = (
+            args.max_upload_bytes
+            if args.max_upload_bytes is not None
+            else DEFAULT_MAX_UPLOAD_BYTES
+        )
         tags = [tag.strip() for tag in args.tags.split(",") if tag.strip()]
         if args.approve_clip and args.upload:
             raise PermissionError("--approve-clip and --upload must be separate invocations")
@@ -994,7 +1012,7 @@ def main() -> int:
             owner_approved=args.owner_approved,
             rights_confirmed=args.confirm_rights,
             upload_requested=args.upload,
-            max_upload_bytes=args.max_upload_bytes,
+            max_upload_bytes=effective_max_upload_bytes,
         )
         if args.approve_clip:
             if not args.clip_id or not args.source_id or args.approval_record is None:

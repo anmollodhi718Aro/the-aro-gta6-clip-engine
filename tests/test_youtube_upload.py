@@ -316,7 +316,7 @@ class YouTubeUploadTests(unittest.TestCase):
                         client_secrets=self.client_secrets, token_path=self.root / "token.json",
                         rights_report_path=self.report, approval_record_path=self.root / "approval.json",
                         rights_db_path=db_path, clip_id="clip-1", source_id="source-1",
-                        owner_approved=True, rights_confirmed=True,
+                        owner_approved=True, rights_confirmed=True, max_upload_bytes=DEFAULT_MAX_UPLOAD_BYTES,
                     )
         self.assertEqual(result["video_id"], "video-123")
         self.assertEqual(verify_owner.call_count, 2)
@@ -349,7 +349,7 @@ class YouTubeUploadTests(unittest.TestCase):
                                     client_secrets=self.client_secrets, token_path=self.root / "token.json",
                                     rights_report_path=self.report, approval_record_path=self.root / "approval.json",
                                     rights_db_path=db_path, clip_id="clip-1", source_id="source-1",
-                                    owner_approved=True, rights_confirmed=True,
+                                    owner_approved=True, rights_confirmed=True, max_upload_bytes=DEFAULT_MAX_UPLOAD_BYTES,
                                 )
 
     def test_report_assets_validated_before_grant_checks(self):
@@ -399,7 +399,7 @@ class YouTubeUploadTests(unittest.TestCase):
                             client_secrets=self.client_secrets, token_path=self.root / "token.json",
                             rights_report_path=self.report, approval_record_path=self.root / "approval.json",
                             rights_db_path=db_path, clip_id="clip-1", source_id="source-1",
-                            owner_approved=True, rights_confirmed=True,
+                            owner_approved=True, rights_confirmed=True, max_upload_bytes=DEFAULT_MAX_UPLOAD_BYTES,
                         )
         youtube.videos.return_value.insert.assert_not_called()
 
@@ -419,7 +419,7 @@ class YouTubeUploadTests(unittest.TestCase):
                             client_secrets=self.client_secrets, token_path=self.root / "token.json",
                             rights_report_path=self.report, approval_record_path=self.root / "approval.json",
                             rights_db_path=db_path, clip_id="clip-1", source_id="source-1",
-                            owner_approved=True, rights_confirmed=True,
+                            owner_approved=True, rights_confirmed=True, max_upload_bytes=DEFAULT_MAX_UPLOAD_BYTES,
                         )
         youtube.videos.return_value.insert.assert_not_called()
 
@@ -529,7 +529,7 @@ class YouTubeUploadTests(unittest.TestCase):
                             clip_id="clip-1",
                             source_id="source-1",
                             owner_approved=True,
-                            rights_confirmed=True,
+                            rights_confirmed=True, max_upload_bytes=DEFAULT_MAX_UPLOAD_BYTES,
                         )
         id_token.verify_oauth2_token.assert_called_once_with(
             "mock-token", unittest.mock.ANY, audience="client-id"
@@ -550,7 +550,7 @@ class YouTubeUploadTests(unittest.TestCase):
                             client_secrets=self.client_secrets, token_path=self.root / "token.json",
                             rights_report_path=self.report, approval_record_path=self.root / "approval.json",
                             rights_db_path=db_path, clip_id="clip-1", source_id="source-1",
-                            owner_approved=True, rights_confirmed=True,
+                            owner_approved=True, rights_confirmed=True, max_upload_bytes=DEFAULT_MAX_UPLOAD_BYTES,
                         )
         youtube.videos.return_value.insert.assert_not_called()
 
@@ -570,7 +570,7 @@ class YouTubeUploadTests(unittest.TestCase):
                             client_secrets=self.client_secrets, token_path=self.root / "token.json",
                             rights_report_path=self.report, approval_record_path=self.root / "approval.json",
                             rights_db_path=db_path, clip_id="other-clip", source_id="source-1",
-                            owner_approved=True, rights_confirmed=True,
+                            owner_approved=True, rights_confirmed=True, max_upload_bytes=DEFAULT_MAX_UPLOAD_BYTES,
                         )
         youtube.videos.return_value.insert.assert_not_called()
 
@@ -583,7 +583,8 @@ class YouTubeUploadTests(unittest.TestCase):
             "--title", "THE ARO test", "--not-made-for-kids", "--upload",
             "--owner-approved", "--confirm-rights", "--clip-id", "clip-1",
             "--source-id", "source-1", "--approval-record", str(approval_path),
-            "--rights-db", str(db_path),
+            "--rights-db", str(db_path), "--max-upload-bytes",
+            str(DEFAULT_MAX_UPLOAD_BYTES),
         ]
         with patch.object(sys, "argv", args), patch.dict(os.environ, {"ARO_YOUTUBE_OWNER_GOOGLE_SUBJECT": "google-subject-123", "ARO_YOUTUBE_CHANNEL_ID": "youtube-channel-456"}):
             with patch("backend.app.youtube_upload.upload_video", return_value={"video_id": "mock-id", "url": "https://youtube.invalid/mock-id"}) as upload:
@@ -593,9 +594,49 @@ class YouTubeUploadTests(unittest.TestCase):
         self.assertEqual(upload.call_args.kwargs["source_id"], "source-1")
         self.assertTrue(upload.call_args.kwargs["owner_approved"])
         self.assertTrue(upload.call_args.kwargs["rights_confirmed"])
+        self.assertEqual(
+            upload.call_args.kwargs["max_upload_bytes"], DEFAULT_MAX_UPLOAD_BYTES
+        )
         self.assertEqual(upload.call_args.kwargs["expected_google_subject"], "google-subject-123")
         self.assertEqual(upload.call_args.kwargs["expected_channel_id"], "youtube-channel-456")
 
+
+
+    def test_upload_video_requires_explicit_device_limit_before_oauth(self):
+        with patch("backend.app.youtube_upload._authorize_google") as authorize:
+            with self.assertRaisesRegex(PermissionError, "explicit device-selected"):
+                upload_video(
+                    self.video,
+                    {"snippet": {"title": "Test"}, "status": {"privacyStatus": "private"}},
+                    client_secrets=self.client_secrets,
+                    token_path=self.root / "token.json",
+                    rights_report_path=self.report,
+                    approval_record_path=self.root / "approval.json",
+                    rights_db_path=self.root / "source_rights.sqlite3",
+                    clip_id="clip-1",
+                    source_id="source-1",
+                    owner_approved=True,
+                    rights_confirmed=True,
+                )
+        authorize.assert_not_called()
+        self.assertFalse((self.root / "token.json").exists())
+
+    def test_cli_upload_without_explicit_limit_stops_before_upload(self):
+        db_path = self.root / "source_rights.sqlite3"
+        self._write_upload_rights(db_path)
+        args = [
+            "youtube_upload.py", str(self.video), "--rights-report", str(self.report),
+            "--title", "THE ARO test", "--not-made-for-kids", "--upload",
+            "--owner-approved", "--confirm-rights", "--clip-id", "clip-1",
+            "--source-id", "source-1",
+            "--approval-record", str(self.root / "approval.json"),
+            "--rights-db", str(db_path),
+        ]
+        with patch.object(sys, "argv", args):
+            with patch("backend.app.youtube_upload.upload_video") as upload:
+                from backend.app.youtube_upload import main
+                self.assertEqual(main(), 2)
+        upload.assert_not_called()
 
     def test_upload_fails_closed_without_owner_env_config(self):
         db_path = self.root / "source_rights.sqlite3"
@@ -611,7 +652,7 @@ class YouTubeUploadTests(unittest.TestCase):
                         client_secrets=self.client_secrets, token_path=self.root / "token.json",
                         rights_report_path=self.report, approval_record_path=self.root / "approval.json",
                         rights_db_path=db_path, clip_id="clip-1", source_id="source-1",
-                        owner_approved=True, rights_confirmed=True,
+                        owner_approved=True, rights_confirmed=True, max_upload_bytes=DEFAULT_MAX_UPLOAD_BYTES,
                     )
         youtube.videos.return_value.insert.assert_not_called()
 
@@ -682,7 +723,7 @@ class YouTubeUploadTests(unittest.TestCase):
                         client_secrets=self.client_secrets, token_path=self.root / "token.json",
                         rights_report_path=self.report, approval_record_path=self.root / "approval.json",
                         rights_db_path=db_path, clip_id="clip-1", source_id="source-1",
-                        owner_approved=True, rights_confirmed=True,
+                        owner_approved=True, rights_confirmed=True, max_upload_bytes=DEFAULT_MAX_UPLOAD_BYTES,
                     )
         self.assertEqual(result["video_id"], "immutable-video")
         self.assertEqual(captured["uploaded_bytes"], approved_bytes)
@@ -757,7 +798,7 @@ class YouTubeUploadTests(unittest.TestCase):
                             approval_record_path=self.root / "approval.json",
                             rights_db_path=self.root / "source_rights.sqlite3",
                             clip_id="clip-1", source_id="source-1",
-                            owner_approved=True, rights_confirmed=True,
+                            owner_approved=True, rights_confirmed=True, max_upload_bytes=DEFAULT_MAX_UPLOAD_BYTES,
                         )
                 authorize.assert_not_called()
 
@@ -952,7 +993,7 @@ class YouTubeDestinationProfileTests(unittest.TestCase):
                     approval_record_path=self.root / "aroanmol7" / "a.json",
                     rights_db_path=self.root / "rights.sqlite3",
                     clip_id="clip-1", source_id="source-1",
-                    owner_approved=True, rights_confirmed=True,
+                    owner_approved=True, rights_confirmed=True, max_upload_bytes=DEFAULT_MAX_UPLOAD_BYTES,
                     expected_google_subject="google-subject-one",
                 )
         authorize.assert_not_called()
@@ -993,6 +1034,7 @@ class YouTubeDestinationProfileTests(unittest.TestCase):
             "--source-id", "profile-source-1",
             "--approval-record", str(approval),
             "--rights-db", str(self.root / "rights.sqlite3"),
+            "--max-upload-bytes", str(DEFAULT_MAX_UPLOAD_BYTES),
         ]
         with patch.object(sys, "argv", args), patch.dict(os.environ, {}, clear=True):
             with patch("backend.app.youtube_upload.upload_video", return_value={

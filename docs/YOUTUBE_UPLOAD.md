@@ -141,10 +141,12 @@ exactly one audience declaration: `--made-for-kids` or
 `--not-made-for-kids`. Do not guess the correct declaration.
 
 The video must be an existing local regular file, not a symlink. Its size is
-bounded by `--max-upload-bytes` (default 256 MiB), enforced by a stat
-preflight and again incrementally while reading, so a growing source cannot
-bypass the ceiling. Set the limit explicitly for the available memory
-budget.
+bounded by `--max-upload-bytes`, enforced by a stat preflight and again
+incrementally while reading, so a growing source cannot bypass the ceiling.
+An actual `--upload` requires an explicit device-selected
+`--max-upload-bytes` value appropriate for the available memory budget;
+there is no silent default for uploading. Dry-run and approval-only
+commands use the conservative 256 MiB default when no limit is given.
 
 ## 5. Record authenticated PRIVATE approval for one exact clip
 
